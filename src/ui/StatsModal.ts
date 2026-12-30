@@ -20,13 +20,25 @@ export class StatsModal extends Modal {
         Chart.register(...registerables);
 
         const stats = this.plugin.dataManager.getDetailedStats();
+        const chartsContainer = this.contentEl.createDiv({ cls: 'fsrs-stats-charts' });
 
         this.renderHeader(stats);
-        this.renderRetentionCurve(stats);
-        this.renderChartsRow(stats);
-        this.renderHeatmap(stats);
-        this.renderPerDeckChart(stats);
-        this.renderActivityForecast(stats);
+        this.renderRetentionCurve(chartsContainer, stats);
+        this.renderChartsRow(chartsContainer, stats);
+        this.renderHeatmap(chartsContainer, stats);
+        this.renderPerDeckChart(chartsContainer, stats);
+        this.renderActivityForecast(chartsContainer, stats);
+    }
+
+    private resolveCssColor(varName: string, fallback: string, alpha?: number): string {
+        const doc = this.contentEl.ownerDocument;
+        const win = doc.defaultView ?? activeWindow;
+        const raw = win.getComputedStyle(doc.body).getPropertyValue(varName).trim();
+        if (!raw) return fallback;
+        if (alpha !== undefined) {
+            return `rgba(${raw}, ${alpha})`;
+        }
+        return raw;
     }
 
     private renderHeader(stats: ReturnType<FSRSFlashcardsPlugin['dataManager']['getDetailedStats']>) {
@@ -46,16 +58,21 @@ export class StatsModal extends Modal {
         createCard('award', (stats.maturity.mature + stats.maturity.young).toString(), 'Total learned', 'neutral');
     }
 
-    private renderRetentionCurve(stats: ReturnType<FSRSFlashcardsPlugin['dataManager']['getDetailedStats']>) {
+    private renderRetentionCurve(parent: HTMLElement, stats: ReturnType<FSRSFlashcardsPlugin['dataManager']['getDetailedStats']>) {
         if (stats.retentionCurve.length < 2) return;
 
-        const card = this.contentEl.createDiv({ cls: 'fsrs-chart-card' });
+        const card = parent.createDiv({ cls: 'fsrs-chart-card' });
         const header = card.createDiv({ cls: 'fsrs-chart-header' });
         setIcon(header.createDiv({ cls: 'fsrs-chart-icon' }), 'trending-up');
         header.createEl('h3', { text: 'Retention rate' });
 
         const wrapper = card.createDiv({ cls: 'fsrs-chart-canvas-wrapper' });
         const canvas = wrapper.createEl('canvas');
+
+        const accentColor = this.resolveCssColor('--interactive-accent', '#7c3aed');
+        const greenColor = this.resolveCssColor('--color-green', '#22c55e');
+        const greenFill = this.resolveCssColor('--color-green-rgb', 'rgba(34, 197, 94, 0.1)', 0.1);
+        const gridColor = this.resolveCssColor('--background-modifier-border', 'rgba(128, 128, 128, 0.2)');
 
         const chart = new Chart(canvas, {
             type: 'line',
@@ -65,7 +82,7 @@ export class StatsModal extends Modal {
                     {
                         label: 'Predicted',
                         data: stats.retentionCurve.map(r => r.predicted),
-                        borderColor: 'var(--interactive-accent)',
+                        borderColor: accentColor,
                         backgroundColor: 'transparent',
                         borderWidth: 2,
                         borderDash: [5, 5],
@@ -75,8 +92,8 @@ export class StatsModal extends Modal {
                     {
                         label: 'Actual',
                         data: stats.retentionCurve.map(r => r.actual),
-                        borderColor: 'var(--color-green)',
-                        backgroundColor: 'rgba(var(--color-green-rgb), 0.1)',
+                        borderColor: greenColor,
+                        backgroundColor: greenFill,
                         borderWidth: 2,
                         fill: true,
                         tension: 0.3,
@@ -92,7 +109,7 @@ export class StatsModal extends Modal {
                         min: 0,
                         max: 1,
                         ticks: { callback: (v) => `${Math.round(Number(v) * 100)}%` },
-                        grid: { color: 'var(--background-modifier-border)' },
+                        grid: { color: gridColor },
                     },
                     x: { grid: { display: false }, ticks: { maxTicksLimit: 12 } },
                 },
@@ -101,8 +118,8 @@ export class StatsModal extends Modal {
         this.chartInstances.push(chart);
     }
 
-    private renderChartsRow(stats: ReturnType<FSRSFlashcardsPlugin['dataManager']['getDetailedStats']>) {
-        const row = this.contentEl.createDiv({ cls: 'fsrs-charts-row' });
+    private renderChartsRow(parent: HTMLElement, stats: ReturnType<FSRSFlashcardsPlugin['dataManager']['getDetailedStats']>) {
+        const row = parent.createDiv({ cls: 'fsrs-charts-row' });
 
         // Maturity donut
         const donutCard = row.createDiv({ cls: 'fsrs-chart-card fsrs-chart-card-half' });
@@ -113,7 +130,12 @@ export class StatsModal extends Modal {
         const donutWrapper = donutCard.createDiv({ cls: 'fsrs-chart-canvas-wrapper' });
         const donutCanvas = donutWrapper.createEl('canvas');
         const m = stats.maturity;
-        const maturityColors = ['--color-red', '--color-orange', '--interactive-accent', '--color-green'];
+        const maturityColors = [
+            this.resolveCssColor('--color-red', '#ef4444'),
+            this.resolveCssColor('--color-orange', '#f97316'),
+            this.resolveCssColor('--interactive-accent', '#7c3aed'),
+            this.resolveCssColor('--color-green', '#22c55e'),
+        ];
         const maturityLabels = ['New', 'Learning', 'Young', 'Mature'];
         const maturityData = [m.new, m.learning, m.young, m.mature];
 
@@ -123,7 +145,7 @@ export class StatsModal extends Modal {
                 labels: maturityLabels,
                 datasets: [{
                     data: maturityData,
-                    backgroundColor: maturityColors.map(c => `var(${c})`),
+                    backgroundColor: maturityColors,
                     borderWidth: 0,
                 }],
             },
@@ -149,6 +171,8 @@ export class StatsModal extends Modal {
 
             const intervalWrapper = intervalCard.createDiv({ cls: 'fsrs-chart-canvas-wrapper' });
             const intervalCanvas = intervalWrapper.createEl('canvas');
+            const accentColor = this.resolveCssColor('--interactive-accent', '#7c3aed');
+            const gridColor = this.resolveCssColor('--background-modifier-border', 'rgba(128, 128, 128, 0.2)');
 
             const intervalChart = new Chart(intervalCanvas, {
                 type: 'bar',
@@ -157,7 +181,7 @@ export class StatsModal extends Modal {
                     datasets: [{
                         label: 'Reviews',
                         data: stats.intervalBuckets.map(b => b.count),
-                        backgroundColor: 'var(--interactive-accent)',
+                        backgroundColor: accentColor,
                         borderRadius: 3,
                     }],
                 },
@@ -166,7 +190,7 @@ export class StatsModal extends Modal {
                     maintainAspectRatio: false,
                     indexAxis: 'y',
                     scales: {
-                        x: { beginAtZero: true, ticks: { precision: 0 }, grid: { color: 'var(--background-modifier-border)' } },
+                        x: { beginAtZero: true, ticks: { precision: 0 }, grid: { color: gridColor } },
                         y: { grid: { display: false } },
                     },
                     plugins: { legend: { display: false } },
@@ -176,20 +200,21 @@ export class StatsModal extends Modal {
         }
     }
 
-    private renderHeatmap(stats: ReturnType<FSRSFlashcardsPlugin['dataManager']['getDetailedStats']>) {
-        const card = this.contentEl.createDiv({ cls: 'fsrs-chart-card' });
+    private renderHeatmap(parent: HTMLElement, stats: ReturnType<FSRSFlashcardsPlugin['dataManager']['getDetailedStats']>) {
+        const card = parent.createDiv({ cls: 'fsrs-chart-card' });
         const header = card.createDiv({ cls: 'fsrs-chart-header' });
         setIcon(header.createDiv({ cls: 'fsrs-chart-icon' }), 'calendar');
         header.createEl('h3', { text: '12-month activity' });
 
         const heatmapEl = card.createDiv({ cls: 'fsrs-heatmap' });
 
-        // Group by week
+        // Group by week using local date components to avoid UTC shift
         const weeks: { date: string; count: number }[][] = [];
         let currentWeek: { date: string; count: number }[] = [];
 
         for (const day of stats.heatmapData) {
-            const d = new Date(day.date);
+            const [y, m, dNum] = day.date.split('-').map(Number);
+            const d = new Date(y, m - 1, dNum);
             const dayOfWeek = d.getDay();
             if (dayOfWeek === 0 && currentWeek.length > 0) {
                 weeks.push(currentWeek);
@@ -213,7 +238,7 @@ export class StatsModal extends Modal {
         }
     }
 
-    private renderPerDeckChart(stats: ReturnType<FSRSFlashcardsPlugin['dataManager']['getDetailedStats']>) {
+    private renderPerDeckChart(parent: HTMLElement, stats: ReturnType<FSRSFlashcardsPlugin['dataManager']['getDetailedStats']>) {
         if (stats.perDeckStats.length === 0) return;
 
         const MAX_VISIBLE_DECKS = 15;
@@ -241,22 +266,26 @@ export class StatsModal extends Modal {
             learningData = [...visible.map(d => d.learning), rest.reduce((s, d) => s + d.learning, 0)];
         }
 
-        const card = this.contentEl.createDiv({ cls: 'fsrs-chart-card' });
+        const card = parent.createDiv({ cls: 'fsrs-chart-card' });
         const header = card.createDiv({ cls: 'fsrs-chart-header' });
         setIcon(header.createDiv({ cls: 'fsrs-chart-icon' }), 'layers');
         header.createEl('h3', { text: `Per-deck breakdown (${stats.perDeckStats.length} decks)` });
 
         const wrapper = card.createDiv({ cls: 'fsrs-chart-canvas-wrapper' });
         const canvas = wrapper.createEl('canvas');
+        const redColor = this.resolveCssColor('--color-red', '#ef4444');
+        const orangeColor = this.resolveCssColor('--color-orange', '#f97316');
+        const accentColor = this.resolveCssColor('--interactive-accent', '#7c3aed');
+        const gridColor = this.resolveCssColor('--background-modifier-border', 'rgba(128, 128, 128, 0.2)');
 
         const chart = new Chart(canvas, {
             type: 'bar',
             data: {
                 labels,
                 datasets: [
-                    { label: 'New', data: newData, backgroundColor: 'var(--color-red)', borderRadius: 2 },
-                    { label: 'Learning', data: learningData, backgroundColor: 'var(--color-orange)', borderRadius: 2 },
-                    { label: 'Due', data: dueData, backgroundColor: 'var(--interactive-accent)', borderRadius: 2 },
+                    { label: 'New', data: newData, backgroundColor: redColor, borderRadius: 2 },
+                    { label: 'Learning', data: learningData, backgroundColor: orangeColor, borderRadius: 2 },
+                    { label: 'Due', data: dueData, backgroundColor: accentColor, borderRadius: 2 },
                 ],
             },
             options: {
@@ -264,7 +293,7 @@ export class StatsModal extends Modal {
                 responsive: true,
                 maintainAspectRatio: false,
                 scales: {
-                    x: { stacked: true, beginAtZero: true, ticks: { precision: 0 }, grid: { color: 'var(--background-modifier-border)' } },
+                    x: { stacked: true, beginAtZero: true, ticks: { precision: 0 }, grid: { color: gridColor } },
                     y: { stacked: true, grid: { display: false } },
                 },
                 plugins: {
@@ -275,8 +304,8 @@ export class StatsModal extends Modal {
         this.chartInstances.push(chart);
     }
 
-    private renderActivityForecast(stats: ReturnType<FSRSFlashcardsPlugin['dataManager']['getDetailedStats']>) {
-        const chartsSection = this.contentEl.createDiv({ cls: 'fsrs-charts-row' });
+    private renderActivityForecast(parent: HTMLElement, stats: ReturnType<FSRSFlashcardsPlugin['dataManager']['getDetailedStats']>) {
+        const chartsSection = parent.createDiv({ cls: 'fsrs-charts-row' });
 
         // Activity
         const activityCard = chartsSection.createDiv({ cls: 'fsrs-chart-card fsrs-chart-card-half' });
@@ -292,6 +321,11 @@ export class StatsModal extends Modal {
             return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
         });
 
+        const accentColor = this.resolveCssColor('--interactive-accent', '#7c3aed');
+        const accentFill = this.resolveCssColor('--interactive-accent-rgb', 'rgba(124, 58, 237, 0.1)', 0.1);
+        const orangeColor = this.resolveCssColor('--color-orange', '#f97316');
+        const gridColor = this.resolveCssColor('--background-modifier-border', 'rgba(128, 128, 128, 0.2)');
+
         const activityChart = new Chart(activityCanvas, {
             type: 'line',
             data: {
@@ -299,8 +333,8 @@ export class StatsModal extends Modal {
                 datasets: [{
                     label: 'Reviews',
                     data: stats.activity,
-                    borderColor: 'var(--interactive-accent)',
-                    backgroundColor: 'rgba(var(--interactive-accent-rgb), 0.1)',
+                    borderColor: accentColor,
+                    backgroundColor: accentFill,
                     borderWidth: 2,
                     fill: true,
                     tension: 0.4,
@@ -312,7 +346,7 @@ export class StatsModal extends Modal {
                 responsive: true,
                 maintainAspectRatio: false,
                 scales: {
-                    y: { beginAtZero: true, ticks: { precision: 0 }, grid: { color: 'var(--background-modifier-border)' } },
+                    y: { beginAtZero: true, ticks: { precision: 0 }, grid: { color: gridColor } },
                     x: { grid: { display: false }, ticks: { maxTicksLimit: 10 } },
                 },
                 plugins: { legend: { display: false } },
@@ -341,7 +375,7 @@ export class StatsModal extends Modal {
                 datasets: [{
                     label: 'Due',
                     data: stats.forecast,
-                    backgroundColor: 'var(--color-orange)',
+                    backgroundColor: orangeColor,
                     borderRadius: 4,
                 }],
             },
@@ -349,7 +383,7 @@ export class StatsModal extends Modal {
                 responsive: true,
                 maintainAspectRatio: false,
                 scales: {
-                    y: { beginAtZero: true, ticks: { precision: 0 }, grid: { color: 'var(--background-modifier-border)' } },
+                    y: { beginAtZero: true, ticks: { precision: 0 }, grid: { color: gridColor } },
                     x: { grid: { display: false } },
                 },
                 plugins: { legend: { display: false } },

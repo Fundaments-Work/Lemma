@@ -16,7 +16,10 @@ export class ReviewModal extends Modal {
     private deckName: string | null;
     private currentCardIndex = 0;
     private undoButton: HTMLElement | null = null;
-    private state: 'question' | 'answer' = 'question';
+    private editButton: HTMLElement | null = null;
+    private state: 'question' | 'answer' | 'complete' = 'question';
+    private isClosed = false;
+    private renderVersion = 0;
     private isInPlaceImage = false;
     private activeInPlaceView: 'question' | 'answer' = 'question';
     private cardContainer: HTMLElement;
@@ -47,20 +50,30 @@ export class ReviewModal extends Modal {
     }
 
     onOpen() {
+        this.isClosed = false;
+        this.renderVersion = 0;
         this.renderComponent = new Component();
+        this.renderComponent.load?.();
         this.containerEl.addClass('fsrs-review-modal-immersive');
+        if (this.queue.length === 0) {
+            this.titleEl.setText(this.deckName ? this.deckName : 'Reviewing');
+            this.showCompletionScreen();
+            return;
+        }
         const deckPrefix = this.deckName ? this.deckName : 'Reviewing';
         this.titleEl.empty();
         this.titleEl.createSpan({ text: deckPrefix });
         this.titleEl.createSpan({ text: `${this.currentCardIndex + 1}/${this.queue.length}`, cls: 'fsrs-counter-badge' });
         this.setupUI();
         void this.showNextCard();
-        for (const key of [' ', 'Enter', '1', '2', '3', '4', 'z', 'Z']) {
+        for (const key of [' ', 'Enter', '1', '2', '3', '4', 'z', 'Z', 'p', 'P', 'f', 'F']) {
             this.scope.register([], key, (evt: KeyboardEvent) => this.handleKeyPress(evt));
         }
     }
 
     onClose() {
+        this.isClosed = true;
+        this.renderVersion++;
         for (const { target, type, handler } of this.boundHandlers) {
             target.removeEventListener(type, handler);
         }
@@ -70,31 +83,58 @@ export class ReviewModal extends Modal {
         this.plugin.refreshDashboardView();
     }
 
+    private addBoundHandler(target: EventTarget, type: string, handler: EventListener) {
+        target.addEventListener(type, handler);
+        this.boundHandlers.push({ target, type, handler });
+    }
+
     private setupUI() {
         const card = this.getCurrentCard();
-        this.modalEl.find('.modal-title').addEventListener('click', () => {
-            const data = this.getCurrentCard().fsrsData;
-            if (!data) { new Notice('This is a new card.'); return; }
-            const info = `Stability: ${data.stability.toFixed(2)}\nDifficulty: ${data.difficulty.toFixed(2)}\nReps: ${data.reps}\nLapses: ${data.lapses}\nDue: ${data.due.toLocaleDateString()}`;
-            new Notice(info, 10000);
-        });
-        this.modalEl.find('.modal-title').addClass('fsrs-card-info-title');
+        if (!card) return;
+
+        const titleEl = this.modalEl.querySelector('.modal-title');
+        if (titleEl) {
+            titleEl.addClass('fsrs-card-info-title');
+            titleEl.setAttribute('role', 'button');
+            titleEl.setAttribute('tabindex', '0');
+            const showCardInfo = () => {
+                const current = this.getCurrentCard();
+                if (!current) return;
+                const data = current.fsrsData;
+                if (!data) { new Notice('This is a new card.'); return; }
+                const info = `Stability: ${data.stability.toFixed(2)}\nDifficulty: ${data.difficulty.toFixed(2)}\nReps: ${data.reps}\nLapses: ${data.lapses}\nDue: ${data.due.toLocaleDateString()}`;
+                new Notice(info, 10000);
+            };
+            this.addBoundHandler(titleEl, 'click', showCardInfo);
+            this.addBoundHandler(titleEl, 'keydown', (e: Event) => {
+                const evt = e as KeyboardEvent;
+                if (evt.key === 'Enter' || evt.key === ' ') {
+                    evt.preventDefault();
+                    showCardInfo();
+                }
+            });
+        }
 
         const headerControls = this.modalEl.querySelector('.modal-header-controls')
             ?? this.modalEl.querySelector('.modal-header')?.createDiv({ cls: 'fsrs-header-actions' });
         if (headerControls) {
-            this.undoButton = headerControls.createDiv({ cls: 'clickable-icon' });
+            this.undoButton = headerControls.createEl('button', {
+                cls: 'clickable-icon',
+                attr: { type: 'button', 'aria-label': 'Undo last rating' },
+            });
             setIcon(this.undoButton, 'undo-2');
-            this.undoButton.setAttribute('aria-label', 'Undo last rating');
-            this.undoButton.addEventListener('click', () => this.undoRating());
+            this.addBoundHandler(this.undoButton, 'click', () => this.undoRating());
             this.updateUndoButton();
 
-            const editBtn = headerControls.createDiv({ cls: 'clickable-icon' });
-            setIcon(editBtn, 'pencil');
-            editBtn.setAttribute('aria-label', 'Edit this card');
-            editBtn.addEventListener('click', () => {
-                const { filePath } = this.getCurrentCard();
-                void this.app.workspace.openLinkText(filePath, filePath);
+            this.editButton = headerControls.createEl('button', {
+                cls: 'clickable-icon',
+                attr: { type: 'button', 'aria-label': 'Edit this card' },
+            });
+            setIcon(this.editButton, 'pencil');
+            this.addBoundHandler(this.editButton, 'click', () => {
+                const current = this.getCurrentCard();
+                if (!current) return;
+                void this.app.workspace.openLinkText(current.filePath, current.filePath);
                 this.close();
             });
         }
@@ -119,17 +159,6 @@ export class ReviewModal extends Modal {
         this.inplaceIndicatorEl = this.cardContainer.createDiv({ cls: 'fsrs-inplace-indicator' });
         this.inplaceIndicatorEl.hide();
 
-        const bottomControlsContainer = container.createDiv({ cls: 'fsrs-bottom-controls' });
-
-        this.showAnswerButton = new ButtonComponent(bottomControlsContainer)
-            .setButtonText('Show answer')
-            .setCta()
-            .onClick(() => this.showAnswer());
-        this.showAnswerButton.buttonEl.addClass('fsrs-show-answer-btn');
-
-        this.controlsContainer = bottomControlsContainer.createDiv({ cls: 'fsrs-review-controls' });
-        this.controlsContainer.hide();
-
         this.typeinContainer = container.createDiv({ cls: 'fsrs-typein-container' });
         this.typeinContainer.hide();
 
@@ -140,9 +169,10 @@ export class ReviewModal extends Modal {
         this.typeinFeedback = this.typeinContainer.createDiv({ cls: 'fsrs-typein-feedback' });
         this.typeinFeedback.hide();
 
-        this.typeinInput.addEventListener('keydown', (e: KeyboardEvent) => {
-            if (e.key === 'Enter') {
-                e.preventDefault();
+        this.addBoundHandler(this.typeinInput, 'keydown', (e: Event) => {
+            const evt = e as KeyboardEvent;
+            if (evt.key === 'Enter') {
+                evt.preventDefault();
                 this.typeinCheckBtn.buttonEl.click();
             }
         });
@@ -151,13 +181,13 @@ export class ReviewModal extends Modal {
             .setButtonText('Check')
             .setCta()
             .onClick(() => {
-                const card = this.getCurrentCard();
+                const current = this.getCurrentCard();
+                if (!current || this.state !== 'question') return;
                 const typed = this.typeinInput.value.trim();
-                const correct = card.back.trim();
-                if (!typed) return;
+                const correct = current.back.trim();
 
-                const exactMatch = typed.toLowerCase() === correct.toLowerCase();
-                const keywordMatch = !exactMatch && correct.toLowerCase().split(/\s+/).some(word =>
+                const exactMatch = typed.length > 0 && typed.toLowerCase() === correct.toLowerCase();
+                const keywordMatch = typed.length > 0 && !exactMatch && correct.toLowerCase().split(/\s+/).some(word =>
                     word.length > 3 && typed.toLowerCase().includes(word.toLowerCase())
                 );
 
@@ -166,7 +196,9 @@ export class ReviewModal extends Modal {
                 this.typeinInput.disabled = true;
                 this.typeinCheckBtn.setDisabled(true);
 
-                if (exactMatch) {
+                if (!typed) {
+                    this.typeinFeedback.createSpan({ text: 'No answer entered', cls: 'fsrs-typein-partial' });
+                } else if (exactMatch) {
                     this.typeinFeedback.createSpan({ text: 'Correct', cls: 'fsrs-typein-correct' });
                 } else if (keywordMatch) {
                     this.typeinFeedback.createSpan({ text: 'Close match', cls: 'fsrs-typein-partial' });
@@ -183,14 +215,22 @@ export class ReviewModal extends Modal {
             });
         this.typeinCheckBtn.buttonEl.addClass('fsrs-typein-check-btn');
 
-        const addHandler = (target: EventTarget, type: string, handler: EventListener) => {
-            target.addEventListener(type, handler);
-            this.boundHandlers.push({ target, type, handler });
-        };
-        addHandler(this.cardContainer, 'pointerdown', (e: Event) => this.onGestureStart(e as PointerEvent));
-        addHandler(this.cardContainer, 'pointermove', (e: Event) => this.onGestureMove(e as PointerEvent));
-        addHandler(this.cardContainer, 'pointerup', (e: Event) => this.onGestureEnd(e as PointerEvent));
-        addHandler(this.cardContainer, 'pointerleave', (e: Event) => this.onGestureEnd(e as PointerEvent));
+        const bottomControlsContainer = container.createDiv({ cls: 'fsrs-bottom-controls' });
+
+        this.showAnswerButton = new ButtonComponent(bottomControlsContainer)
+            .setButtonText('Show answer')
+            .setCta()
+            .onClick(() => this.showAnswer());
+        this.showAnswerButton.buttonEl.addClass('fsrs-show-answer-btn');
+
+        this.controlsContainer = bottomControlsContainer.createDiv({ cls: 'fsrs-review-controls' });
+        this.controlsContainer.hide();
+
+        this.addBoundHandler(this.cardContainer, 'pointerdown', (e: Event) => this.onGestureStart(e as PointerEvent));
+        this.addBoundHandler(this.cardContainer, 'pointermove', (e: Event) => this.onGestureMove(e as PointerEvent));
+        this.addBoundHandler(this.cardContainer, 'pointerup', (e: Event) => this.onGestureEnd(e as PointerEvent));
+        this.addBoundHandler(this.cardContainer, 'pointercancel', (e: Event) => this.onGestureEnd(e as PointerEvent));
+        this.addBoundHandler(this.cardContainer, 'pointerleave', (e: Event) => this.onGestureEnd(e as PointerEvent));
     }
 
     private onGestureStart(e: PointerEvent) {
@@ -211,6 +251,7 @@ export class ReviewModal extends Modal {
         const dy = this.gestureCurrentY - this.gestureStartY;
 
         if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
+            this.cardContainer.addClass('is-swiping');
             this.cardContainer.setCssProps({
                 '--fsrs-swipe-dx': `${dx * 0.4}px`,
                 '--fsrs-swipe-dy': `${dy * 0.2}px`,
@@ -233,7 +274,9 @@ export class ReviewModal extends Modal {
         const direction = this.getSwipeDirection(dx, dy);
 
         this.cardContainer.setCssProps({ '--fsrs-swipe-dx': '', '--fsrs-swipe-dy': '', '--fsrs-swipe-rot': '' });
-        this.cardContainer.removeClass('fsrs-swipe-left', 'fsrs-swipe-right', 'fsrs-swipe-up', 'fsrs-swipe-down');
+        this.cardContainer.removeClass('is-swiping', 'fsrs-swipe-left', 'fsrs-swipe-right', 'fsrs-swipe-up', 'fsrs-swipe-down');
+
+        if (e.type === 'pointercancel') return;
 
         if (!direction || this.state !== 'answer') {
             if (e.type === 'pointerup' && this.isInPlaceImage && this.state === 'answer' && Math.hypot(dx, dy) < 10) {
@@ -266,9 +309,10 @@ export class ReviewModal extends Modal {
     }
 
     private createControlButtons() {
+        const card = this.getCurrentCard();
+        if (!card) return;
         this.controlsContainer.empty();
         this.controlsContainer.show();
-        const card = this.getCurrentCard();
         const intervals = this.plugin.dataManager.getNextReviewIntervals(card);
 
         const ratings: Array<{ text: string; rating: Exclude<Rating, Rating.Manual>; cls: string }> = [
@@ -288,13 +332,21 @@ export class ReviewModal extends Modal {
     }
 
     private async showNextCard() {
+        if (this.isClosed) return;
         if (this.currentCardIndex >= this.queue.length) { this.showCompletionScreen(); return; }
+
+        const token = ++this.renderVersion;
+        this.renderComponent.unload();
+        this.renderComponent = new Component();
+        this.renderComponent.load?.();
 
         this.answerContainer.hide();
         this.controlsContainer.hide();
+        this.editButton?.show();
 
         this.state = 'question';
         const card = this.getCurrentCard();
+        if (!card) { this.showCompletionScreen(); return; }
         this.isInPlaceImage = card.type !== 'typein' && isInPlaceImageCard(card);
         this.activeInPlaceView = 'question';
 
@@ -333,7 +385,9 @@ export class ReviewModal extends Modal {
 
         this.frontEl.show();
         await MarkdownRenderer.render(this.app, card.front, this.frontEl, card.filePath, this.renderComponent);
+        if (this.isClosed || token !== this.renderVersion) return;
         await MarkdownRenderer.render(this.app, card.back, this.backEl, card.filePath, this.renderComponent);
+        if (this.isClosed || token !== this.renderVersion) return;
 
         if (card.type === 'typein') {
             this.showAnswerButton.buttonEl.hide();
@@ -390,6 +444,7 @@ export class ReviewModal extends Modal {
 
     private handleRating(rating: Rating) {
         const card = this.getCurrentCard();
+        if (!card || this.state !== 'answer') return;
         this.plugin.dataManager.updateCard(card, rating);
         const data = card.fsrsData;
         if (data && (data.state === State.Learning || data.state === State.Relearning)
@@ -445,6 +500,10 @@ export class ReviewModal extends Modal {
     }
 
     private showCompletionScreen() {
+        this.state = 'complete';
+        this.renderVersion++;
+        this.undoButton?.hide();
+        this.editButton?.hide();
         this.contentEl.empty();
         this.titleEl.setText('Session complete!');
         const container = this.contentEl.createDiv({ cls: 'fsrs-completion-screen' });
@@ -458,16 +517,27 @@ export class ReviewModal extends Modal {
             this.close();
             return;
         }
+        if (this.state === 'complete') return;
 
         const typing = evt.target instanceof HTMLInputElement || evt.target instanceof HTMLTextAreaElement;
         if (typing) return;
-        if (evt.key.toLowerCase() === 'z' && !evt.shiftKey && !evt.altKey) {
+        if (evt.key.toLowerCase() === 'z' && !evt.altKey) {
             evt.preventDefault();
             this.undoRating();
             return;
         }
 
+        const current = this.getCurrentCard();
+        if (!current) return;
+
         if (this.state === 'question') {
+            if (current.type === 'typein') {
+                if (evt.key === 'Enter') {
+                    evt.preventDefault();
+                    this.typeinInput.focus();
+                }
+                return;
+            }
             if (evt.key === ' ' || evt.key === 'Enter') {
                 evt.preventDefault();
                 this.showAnswer();
@@ -476,7 +546,8 @@ export class ReviewModal extends Modal {
         }
 
         if (this.state === 'answer') {
-            if (this.isInPlaceImage && (evt.key === ' ' || evt.key === 'Enter' || evt.key === 'p' || evt.key === 'f')) {
+            const keyLower = evt.key.toLowerCase();
+            if (this.isInPlaceImage && (evt.key === ' ' || evt.key === 'Enter' || keyLower === 'p' || keyLower === 'f')) {
                 evt.preventDefault();
                 this.toggleInPlaceView();
                 return;
@@ -502,5 +573,5 @@ export class ReviewModal extends Modal {
         }
     }
 
-    private getCurrentCard(): Card { return this.queue[this.currentCardIndex]; }
+    private getCurrentCard(): Card | undefined { return this.queue[this.currentCardIndex]; }
 }

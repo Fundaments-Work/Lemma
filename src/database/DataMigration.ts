@@ -18,7 +18,27 @@ export interface LegacyPluginData {
         cardId: string;
         timestamp: number;
         rating: Rating;
+        xp?: number;
     }>;
+}
+
+function coerceFsrsDates(fsrsData: FSRSCard): FSRSCard {
+    const due = fsrsData.due instanceof Date ? fsrsData.due : new Date(fsrsData.due);
+    if (Number.isNaN(due.getTime())) {
+        throw new Error('Invalid due date in legacy card data');
+    }
+    const rawLast = fsrsData.last_review;
+    const lastReview = rawLast === undefined || rawLast === null
+        ? undefined
+        : (rawLast instanceof Date ? rawLast : new Date(rawLast));
+    if (lastReview && Number.isNaN(lastReview.getTime())) {
+        throw new Error('Invalid last_review date in legacy card data');
+    }
+    return {
+        ...fsrsData,
+        due,
+        ...(lastReview ? { last_review: lastReview } : {}),
+    };
 }
 
 export class DataMigration {
@@ -43,12 +63,15 @@ export class DataMigration {
             console.debug(`Migrating ${Object.keys(legacyData.cardData).length} card states...`);
             let migratedCards = 0;
             let skippedCards = 0;
+            let failedCards = 0;
+            let firstError: unknown = null;
 
             for (const [cardId, fsrsData] of Object.entries(legacyData.cardData)) {
-                const mapping = deckMapping[cardId];
-                
+                const mapping = deckMapping[cardId] ?? (cardId.startsWith('note::')
+                    ? { deckId: '', filePath: cardId.slice(6) }
+                    : undefined);
+
                 if (!mapping) {
-                    // Debug log instead of warning for orphaned cards
                     console.debug(`No deck mapping found for card: ${cardId} (orphaned)`);
                     skippedCards++;
                     continue;
@@ -59,28 +82,39 @@ export class DataMigration {
                         cardId,
                         mapping.deckId,
                         mapping.filePath,
-                        fsrsData
+                        coerceFsrsDates(fsrsData)
                     );
                     migratedCards++;
                 } catch (error) {
                     console.error(`Failed to migrate card ${cardId}:`, error);
-                    skippedCards++;
+                    failedCards++;
+                    if (!firstError) firstError = error;
                 }
             }
 
-            console.debug(`Card states migrated: ${migratedCards}, skipped: ${skippedCards}`);
+            console.debug(`Card states migrated: ${migratedCards}, skipped: ${skippedCards}, failed: ${failedCards}`);
+            if (failedCards > 0) {
+                throw firstError instanceof Error ? firstError : new Error(`Failed to migrate ${failedCards} card states`);
+            }
 
             // 3. Migrate Review History
             console.debug(`Migrating ${legacyData.reviewHistory.length} review logs...`);
             let migratedLogs = 0;
+            let failedLogs = 0;
 
             for (const log of legacyData.reviewHistory) {
                 try {
-                    await this.pouchDB.addReviewLog(log.cardId, log.timestamp, log.rating);
+                    await this.pouchDB.addReviewLog(log.cardId, log.timestamp, log.rating, log.xp);
                     migratedLogs++;
                 } catch (error) {
-                    console.error(`Failed to migrate review log:`, error);
+                    console.error('Failed to migrate review log:', error);
+                    failedLogs++;
+                    if (!firstError) firstError = error;
                 }
+            }
+
+            if (failedLogs > 0) {
+                throw firstError instanceof Error ? firstError : new Error(`Failed to migrate ${failedLogs} review logs`);
             }
 
             console.debug(`Review logs migrated: ${migratedLogs}`);

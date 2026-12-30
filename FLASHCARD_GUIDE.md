@@ -388,8 +388,8 @@ Run the command `Tag current note as flashcard deck` on any existing note to imm
 | `Add a type-in single-line card` | Insert `Q::A ?type` template | - |
 | `Open dashboard` | Open study dashboard | - |
 | `Review due notes` | Start whole-note review queue | - |
-| `Sync Now` | Manual sync (if enabled) | - |
-| `Check Sync Status` | View sync status | - |
+| `Sync now` | Manual sync (if enabled) | - |
+| `Check sync status` | View sync status | - |
 
 ### Review Session Hotkeys & Gestures
 

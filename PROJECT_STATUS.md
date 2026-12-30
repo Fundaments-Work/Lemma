@@ -1,12 +1,12 @@
 # Lemma — Project status
 
-## Current state (v1.2.0)
+## Current state (v1.2.2)
 
 All core features are implemented and functional:
 
 ### Phase 1 — Foundation (completed)
 - [x] Modular code structure (`src/data/`, `src/ui/`, `src/plugin/`)
-- [x] Test suite — Vitest, 83 tests, Obsidian mocks and a real PouchDB on `fake-indexeddb`
+- [x] Test suite — Vitest, Obsidian mocks and a real PouchDB on `fake-indexeddb`
 - [x] Single-line card syntax (`Q::A` basic, `Q:::A` reversed)
 - [x] Stable block IDs for single-line cards (`^blockId` suffix)
 - [x] Whole-note review (`#review` tag system)
@@ -49,7 +49,8 @@ All core features are implemented and functional:
 - [x] Community review compliance: release assets limited to `main.js`, `manifest.json`, and `styles.css`; `package-lock.json` restored with all `resolved` URLs on the public npm registry and `.npmrc` pinning that registry; `skipLibCheck` enabled for the scanner's standalone `tsc` run; the pnpm lockfile was removed so the scanner selects `npm ci`, and release builds use npm; `obsidian` typings pinned to 1.8.7; `minAppVersion` raised to 1.7.2 to match the APIs already in use; scanner disclosures documented
 - [x] Undo last rating, same-session requeue of learning cards, JSON backup and merge-import, Anki text and CSV card import (v1.2.0)
 - [x] Vault-scoped database name for new installs, with existing installs keeping `lemma_local` (v1.2.0)
-- [ ] Per-deck settings overrides
+- [x] Per-deck settings overrides (frontmatter `newCardsPerDay`, `reviewsPerDay`, `requestRetention`)
+- [x] Sibling card burying and leech detection (v1.2.1)
 
 ### Phase 3 — Polish (planned)
 - [ ] Declarative settings API (`getSettingDefinitions`) migration to replace the deprecated `display()` method on Obsidian 1.13+
@@ -74,10 +75,9 @@ All core features are implemented and functional:
 
 ## Near-term priorities
 
-1. **Per-deck settings** — per-deck new/review limits & desired retention overrides
-2. **PouchDB write batching** — batch review logs to reduce IndexedDB write cycles
-3. **Anki package (.apkg) import** — scheduling data and media; JSON backup and text/CSV import shipped in 1.2.0
-   **Suspend, bury and leech handling** — needs a card-state model
+1. **PouchDB write batching** — switch `updateCard()` to atomic `recordReview()` `bulkDocs` writes
+2. **Anki package (.apkg) import** — scheduling data and media; JSON backup and text/CSV import shipped in 1.2.0
+3. **Suspend & manual bury** — per-card suspend/bury flags beyond daily sibling burying
 4. **i18n** — extract UI strings for community translation
 
 ## Long-term possibilities
@@ -89,4 +89,4 @@ All core features are implemented and functional:
 
 ---
 
-*Last updated: 2026-10-20*
+*Last updated: 2026-12-30*

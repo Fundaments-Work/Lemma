@@ -78,7 +78,7 @@ export function isLikelyCorsOrNetworkErrorMessage(message: string): boolean {
 }
 
 export function sanitizeCredentialForUrl(value: string): string {
-    return value.replace(/%(?![0-9a-fA-F]{2})/g, '%25');
+    return encodeURIComponent(value);
 }
 
 export function sanitizeUrlForDisplay(value: string): string {
@@ -118,10 +118,10 @@ export function buildAuthenticatedUrl(url: string, dbName: string, username: str
         urlObj.pathname = pathSegments.length > 0 ? `/${pathSegments.join('/')}` : '/';
 
         if (username) {
-            urlObj.username = sanitizeCredentialForUrl(username);
+            urlObj.username = username.replace(/%/g, '%25');
         }
         if (password) {
-            urlObj.password = sanitizeCredentialForUrl(password);
+            urlObj.password = password.replace(/%/g, '%25');
         }
 
         return urlObj.toString();

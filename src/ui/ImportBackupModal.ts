@@ -7,6 +7,8 @@ type FSRSFlashcardsPlugin = import('../plugin/main').FSRSFlashcardsPlugin;
 export class ImportBackupModal extends Modal {
     private plugin: FSRSFlashcardsPlugin;
     private content: BackupContent | null = null;
+    private isClosed = false;
+    private selectionToken = 0;
 
     constructor(app: App, plugin: FSRSFlashcardsPlugin) {
         super(app);
@@ -14,6 +16,8 @@ export class ImportBackupModal extends Modal {
     }
 
     onOpen() {
+        this.isClosed = false;
+        this.selectionToken = 0;
         this.titleEl.setText('Import review data');
         const intro = this.contentEl.createEl('p', {
             text: 'Choose a Lemma backup or a data.json file. Schedules are merged: a card keeps whichever version was reviewed most recently, and nothing is deleted.',
@@ -29,19 +33,24 @@ export class ImportBackupModal extends Modal {
         importBtn.onClick(() => { void this.runImport(importBtn); });
 
         input.addEventListener('change', () => {
+            const token = ++this.selectionToken;
             void (async () => {
                 this.content = null;
                 importBtn.setDisabled(true);
                 const file = input.files?.[0];
                 if (!file) return;
                 try {
-                    this.content = parseBackup(await file.text());
+                    const text = await file.text();
+                    if (this.isClosed || token !== this.selectionToken) return;
+                    this.content = parseBackup(text);
                     const cards = Object.keys(this.content.cardData).length;
                     summary.setText(`Found ${cards} card schedules and ${this.content.reviewHistory.length} reviews.`
                         + (this.content.skipped ? ` ${this.content.skipped} invalid entries will be skipped.` : ''));
                     importBtn.setDisabled(cards === 0 && this.content.reviewHistory.length === 0);
                 } catch (error: unknown) {
-                    summary.setText(getErrorMessage(error));
+                    if (!this.isClosed && token === this.selectionToken) {
+                        summary.setText(getErrorMessage(error));
+                    }
                 }
             })();
         });
@@ -62,6 +71,8 @@ export class ImportBackupModal extends Modal {
     }
 
     onClose() {
+        this.isClosed = true;
+        this.selectionToken++;
         this.contentEl.empty();
     }
 }

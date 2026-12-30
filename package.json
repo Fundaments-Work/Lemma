@@ -5,9 +5,9 @@
   "main": "main.js",
   "scripts": {
     "dev": "node esbuild.config.mjs",
-    "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
+    "build": "tsc --noEmit && node esbuild.config.mjs production",
     "deploy": "npm run build && node deploy.mjs",
-    "lint": "eslint main.ts src/**/*.ts",
+    "lint": "eslint main.ts \"src/**/*.ts\"",
     "lint:fix": "eslint main.ts src/**/*.ts --fix",
     "test": "vitest run",
     "test:watch": "vitest"
@@ -62,7 +62,7 @@
     "chart.js": "^4.5.1",
     "events": "^3.3.0",
     "pouchdb-browser": "^9.0.0",
-    "ts-fsrs": "^4.1.1"
+    "ts-fsrs": "^4.7.1"
   },
   "overrides": {
     "uuid": "^11.1.1"

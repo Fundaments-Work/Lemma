@@ -1,4 +1,5 @@
 import { App, Modal, Setting, Notice, normalizePath } from 'obsidian';
+import { getErrorMessage } from '../data/constants';
 
 type FSRSFlashcardsPlugin = import('../plugin/main').FSRSFlashcardsPlugin;
 
@@ -43,7 +44,11 @@ export class CreateDeckModal extends Modal {
                 .setCta()
                 .onClick(() => void this.handleCreate()));
 
-        this.scope.register([], 'Enter', () => void this.handleCreate());
+        this.scope.register([], 'Enter', (evt: KeyboardEvent) => {
+            if (evt.target instanceof HTMLButtonElement) return;
+            evt.preventDefault();
+            void this.handleCreate();
+        });
     }
 
     onClose() {
@@ -59,30 +64,34 @@ export class CreateDeckModal extends Modal {
         const cleanName = this.deckName.replace(/[\\/:*?"<>|]/g, '-');
         let fullPath = cleanName.endsWith('.md') ? cleanName : `${cleanName}.md`;
 
-        if (this.folderPath) {
-            const cleanFolder = normalizePath(this.folderPath);
-            if (!this.app.vault.getAbstractFileByPath(cleanFolder)) {
-                await this.app.vault.createFolder(cleanFolder);
+        try {
+            if (this.folderPath) {
+                const cleanFolder = normalizePath(this.folderPath);
+                if (!this.app.vault.getAbstractFileByPath(cleanFolder)) {
+                    await this.app.vault.createFolder(cleanFolder);
+                }
+                fullPath = `${cleanFolder}/${fullPath}`;
             }
-            fullPath = `${cleanFolder}/${fullPath}`;
+            fullPath = normalizePath(fullPath);
+
+            const existing = this.app.vault.getAbstractFileByPath(fullPath);
+            if (existing) {
+                new Notice(`A file already exists at ${fullPath}`);
+                return;
+            }
+
+            const deckTagName = this.plugin.settings.deckTag.replace(/^#/, '');
+            const initialContent = `---\ntags:\n  - ${deckTagName}\n---\n\n# ${this.deckName}\n\n`;
+
+            const newFile = await this.app.vault.create(fullPath, initialContent);
+            this.close();
+
+            const leaf = this.app.workspace.getLeaf(false);
+            await leaf.openFile(newFile);
+            new Notice(`Deck created: ${this.deckName}`);
+            this.plugin.refreshDashboardView();
+        } catch (error: unknown) {
+            new Notice(`Could not create deck: ${getErrorMessage(error)}`, 7000);
         }
-        fullPath = normalizePath(fullPath);
-
-        const existing = this.app.vault.getAbstractFileByPath(fullPath);
-        if (existing) {
-            new Notice(`A file already exists at ${fullPath}`);
-            return;
-        }
-
-        const deckTagName = this.plugin.settings.deckTag.replace(/^#/, '');
-        const initialContent = `---\ntags:\n  - ${deckTagName}\n---\n\n# ${this.deckName}\n\n`;
-
-        const newFile = await this.app.vault.create(fullPath, initialContent);
-        this.close();
-
-        const leaf = this.app.workspace.getLeaf(false);
-        await leaf.openFile(newFile);
-        new Notice(`Deck created: ${this.deckName}`);
-        this.plugin.refreshDashboardView();
     }
 }

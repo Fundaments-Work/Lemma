@@ -23,7 +23,6 @@ export class ResetProgressModal extends Modal {
 
         warningContainer.createEl('h3', {
             text: 'Warning: this action cannot be undone.',
-            cls: 'mod-warning',
         });
 
         warningContainer.createEl('p', {

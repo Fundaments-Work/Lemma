@@ -1,5 +1,5 @@
 import { App, Modal, Notice, Setting } from 'obsidian';
-import { isRecord, toStringArray } from '../data/constants';
+import { State } from 'ts-fsrs';
 import type { Card } from '../data/types';
 import { ReviewModal } from './ReviewModal';
 
@@ -40,23 +40,27 @@ export class CustomStudyModal extends Modal {
     startSession() {
         const now = new Date();
         const allCards = this.plugin.dataManager.getAllCards();
-        const requiredTags = this.tags.split(',').map(t => t.trim().toLowerCase()).filter(Boolean);
+        const requiredTags = this.tags
+            .split(',')
+            .map(t => t.trim().toLowerCase())
+            .filter(Boolean)
+            .map(t => t.startsWith('#') ? t : `#${t}`);
 
         let queue = allCards.filter((card: Card) => {
             const data = card.fsrsData;
             if (this.state !== 'all') {
-                const cardState = !data ? 'new' : data.due <= now ? 'due' : 'learning';
+                const cardState = !data || data.state === State.New
+                    ? 'new'
+                    : (data.state === State.Learning || data.state === State.Relearning)
+                        ? 'learning'
+                        : data.due <= now
+                            ? 'due'
+                            : 'other';
                 if (this.state !== cardState) return false;
             }
             if (requiredTags.length > 0) {
                 const fileCache = this.app.metadataCache.getCache(card.filePath);
-                const inlineTags = (fileCache?.tags ?? []).map((tag) => tag.tag.toLowerCase());
-                const frontmatter = isRecord(fileCache?.frontmatter) ? fileCache.frontmatter : null;
-                const frontmatterTags = frontmatter
-                    ? toStringArray(frontmatter.tags).map((tag) => `#${tag.toLowerCase()}`)
-                    : [];
-                const fileTags = inlineTags.concat(frontmatterTags);
-                return requiredTags.every(reqTag => fileTags.includes(reqTag));
+                return requiredTags.every(reqTag => this.plugin.dataManager.hasTag(fileCache, reqTag));
             }
             return true;
         });

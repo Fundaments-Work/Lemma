@@ -53,12 +53,22 @@ export function updateNoteStudyActions(plugin: FSRSFlashcardsPlugin): void {
         action.setAttribute('tabindex', '0');
         action.setAttribute('aria-label', 'Study flashcards in this note');
         const actionEl = action;
-        plugin.registerDomEvent(actionEl, 'keydown', (event: KeyboardEvent) => {
+        const handleKeydown = (event: KeyboardEvent) => {
             if (event.key === 'Enter' || event.key === ' ') {
                 event.preventDefault();
                 actionEl.click();
             }
-        });
-        plugin.register(() => actionEl.remove());
+        };
+        const viewComponent = view as unknown as {
+            registerDomEvent?: (el: HTMLElement, type: string, cb: (e: KeyboardEvent) => void) => void;
+            register?: (cb: () => void) => void;
+        };
+        if (typeof viewComponent.registerDomEvent === 'function' && typeof viewComponent.register === 'function') {
+            viewComponent.registerDomEvent(actionEl, 'keydown', handleKeydown);
+            viewComponent.register(() => actionEl.remove());
+        } else {
+            plugin.registerDomEvent(actionEl, 'keydown', handleKeydown);
+            plugin.register(() => actionEl.remove());
+        }
     }
 }

@@ -41,6 +41,17 @@ svg.lemma-icon rect {
 
 /* ── Immersive review modal ── */
 
+body:has(.fsrs-review-modal-immersive) .titlebar,
+body:has(.fsrs-review-modal-immersive) .titlebar * {
+    visibility: hidden;
+    pointer-events: none;
+    -webkit-app-region: no-drag;
+}
+
+.fsrs-review-modal-immersive.modal-container {
+    padding: 0;
+}
+
 .fsrs-review-modal-immersive.modal-container .modal-bg {
     background-color: var(--background-primary);
     opacity: 1;
@@ -52,28 +63,38 @@ svg.lemma-icon rect {
     height: 100vh;
     max-height: 100vh;
     border-radius: 0;
-    padding-top: max(var(--size-4-4), var(--safe-area-inset-top));
-    padding-bottom: max(var(--size-4-4), var(--safe-area-inset-bottom));
+    border: none;
+    box-shadow: none;
+    padding: max(var(--size-4-4), var(--safe-area-inset-top)) var(--size-4-4) max(var(--size-4-4), var(--safe-area-inset-bottom));
 }
 
 .fsrs-review-modal-immersive.modal-container .modal-title {
     white-space: normal;
-    line-height: 1.3;
+    line-height: 22px;
+    padding: 5px 0;
     font-size: var(--font-ui-small);
+    min-width: 0;
+    flex: 1 1 auto;
 }
 
 .fsrs-review-modal-immersive .modal-header {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: space-between;
     gap: var(--size-4-2);
-    padding-right: 44px;
+    padding: 0 40px 0 0;
+    margin: 0;
+    min-height: 32px;
 }
 
 .fsrs-review-modal-immersive .modal-close-button {
     position: absolute;
-    top: var(--size-4-4);
+    top: max(var(--size-4-4), var(--safe-area-inset-top));
     right: var(--size-4-4);
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    margin: 0;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -81,9 +102,21 @@ svg.lemma-icon rect {
 
 .fsrs-review-modal-immersive .modal-header-controls,
 .fsrs-review-modal-immersive .fsrs-header-actions {
+    height: 32px;
     display: flex;
     align-items: center;
-    gap: var(--size-4-2);
+    gap: var(--size-4-1);
+    flex-shrink: 0;
+}
+
+.fsrs-review-modal-immersive .fsrs-header-actions .clickable-icon,
+.fsrs-review-modal-immersive .modal-header-controls .clickable-icon {
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
 }
 
 .fsrs-counter-badge {
@@ -1097,9 +1130,9 @@ svg.lemma-icon rect {
         width: 100%;
     }
 
-    /* Buttons stretch to fill row */
+    /* Action buttons wrap cleanly */
     .fsrs-quick-actions > button {
-        flex: 1 1 0;
+        flex: 1 1 auto;
         min-height: 40px;
         font-size: var(--font-smaller);
         padding-left: var(--size-4-2);
@@ -1216,6 +1249,10 @@ svg.lemma-icon rect {
 
     .fsrs-stat-header-value {
         font-size: var(--font-ui-medium);
+    }
+
+    .fsrs-charts-row {
+        flex-direction: column;
     }
 
     /* Charts */
@@ -1563,7 +1600,7 @@ svg.lemma-icon rect {
     gap: 2px;
     padding: var(--size-4-2);
     overflow-x: auto;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
 }
 
 .fsrs-heatmap-week {
@@ -1607,7 +1644,7 @@ svg.lemma-icon rect {
 
 .fsrs-note-preview {
     max-height: 300px;
-    overflow: hidden;
+    overflow-y: auto;
 }
 
 .fsrs-note-rating-section {
@@ -1671,8 +1708,12 @@ svg.lemma-icon rect {
 
 .fsrs-review-card {
     transition: transform 0.3s ease, box-shadow 0.3s ease;
-    user-select: none;
     transform: translate(var(--fsrs-swipe-dx, 0px), var(--fsrs-swipe-dy, 0px)) rotate(var(--fsrs-swipe-rot, 0deg));
+}
+
+.fsrs-review-card.is-swiping,
+.fsrs-card-inplace.fsrs-review-card {
+    user-select: none;
 }
 
 .fsrs-no-touch-action {
@@ -1698,14 +1739,6 @@ svg.lemma-icon rect {
 @media (hover: none) and (pointer: coarse) {
     .fsrs-review-controls {
         padding-bottom: max(var(--size-4-4), calc(env(safe-area-inset-bottom) + 16px));
-    }
-
-    .fsrs-rating-again,
-    .fsrs-rating-hard,
-    .fsrs-rating-good,
-    .fsrs-rating-easy {
-        min-height: 48px;
-        padding: var(--size-4-2) var(--size-4-3);
     }
 }
 

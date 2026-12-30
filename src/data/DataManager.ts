@@ -1,12 +1,22 @@
 import { FSRS, Rating, State, createEmptyCard, type Card as FSRSCard } from 'ts-fsrs';
 import { Notice, TFile, type CachedMetadata } from 'obsidian';
 import type { Card, Deck, DeckSettings, FSRSData, FSRSParameters, Gamification, NoteReviewData, PluginData, ReviewLog } from './types';
-import { DEFAULT_SETTINGS, isRecord, cyrb53hex, LEGACY_DATABASE_NAME, getDocsWritten, getErrorMessage, isLikelyCorsOrNetworkErrorMessage, buildAuthenticatedUrl, sanitizeUrlForDisplay } from './constants';
+import { DEFAULT_SETTINGS, isRecord, cyrb53hex, LEGACY_DATABASE_NAME, getDocsWritten, getErrorMessage, buildAuthenticatedUrl, sanitizeUrlForDisplay } from './constants';
 import { PouchDBManager } from '../database/PouchDBManager';
 import { buildBackup, type BackupContent } from './backup';
 import { buildDeckFolders } from './deckFolders';
 
 type FSRSFlashcardsPlugin = import('../plugin/main').FSRSFlashcardsPlugin;
+
+function getErrorStatus(error: unknown): number | undefined {
+    if (typeof error !== 'object' || error === null || !('status' in error)) return undefined;
+    const status = (error as { status?: unknown }).status;
+    return typeof status === 'number' ? status : undefined;
+}
+
+function stripInlineCode(line: string): string {
+    return line.replace(/`+[^`]*`+/g, '');
+}
 
 export class DataManager {
     private plugin: FSRSFlashcardsPlugin;
@@ -24,10 +34,12 @@ export class DataManager {
     private firstReviewAt: Map<string, number> | null = null;
     private undoStack: Array<{ card: Card; previous: FSRSData | undefined; timestamp: number; gamification: Gamification }> = [];
     private backgroundTasks = new Set<Promise<unknown>>();
+    private pouchQueue: Promise<void> = Promise.resolve();
     private saveQueue: Promise<void> = Promise.resolve();
     private syncRefreshQueue: Promise<void> | null = null;
     private syncRevision = 0;
     private reviewRevision = 0;
+    private lastLogTimestamp = 0;
     private saveError: string | null = null;
     private databaseError: string | null = null;
     private saveFailureNotice: Notice | null = null;
@@ -42,7 +54,7 @@ export class DataManager {
     }
 
     private runInBackground(task: () => Promise<unknown> | undefined, message: string, persistence = true): void {
-        const pending = (async () => {
+        const execute = async () => {
             try {
                 await task();
             } catch (error: unknown) {
@@ -52,8 +64,20 @@ export class DataManager {
                     this.showSaveFailure();
                 }
             }
-        })();
-        void this.trackOperation(pending);
+        };
+        if (persistence) {
+            const chained = this.pouchQueue.then(execute);
+            this.pouchQueue = chained.catch(() => {});
+            void this.trackOperation(chained);
+        } else {
+            void this.trackOperation(execute());
+        }
+    }
+
+    private nextLogTimestamp(nowMs: number): number {
+        const ts = Math.max(nowMs, this.lastLogTimestamp + 1);
+        this.lastLogTimestamp = ts;
+        return ts;
     }
 
     private trackOperation<T>(pending: Promise<T>): Promise<T> {
@@ -95,7 +119,7 @@ export class DataManager {
                     }
                     const change = isRecord(info) && isRecord(info.change) ? info.change : null;
                     const docs: unknown[] | null = change && Array.isArray(change.docs) ? change.docs : null;
-                    const hasReviewChanges = !docs || docs.some(doc => isRecord(doc) && doc._id !== 'settings' && doc._id !== 'sync_meta');
+                    const hasReviewChanges = !docs || docs.some(doc => isRecord(doc) && doc._id !== 'settings' && doc._id !== 'sync_meta' && doc._id !== '_local/sync_meta');
                     if (isRecord(info) && info.direction === 'pull' && hasReviewChanges) {
                         void this.refreshFromSync().catch((error: unknown) => {
                             new Notice(`Could not apply synced progress: ${getErrorMessage(error)}`, 7000);
@@ -104,13 +128,14 @@ export class DataManager {
                 });
 
                 this.pouchDB.onSyncError((err) => {
-                    const message = getErrorMessage(err);
-                    console.error('Sync error:', err);
+                    const message = sanitizeUrlForDisplay(getErrorMessage(err));
+                    console.error('Sync error:', message);
                     new Notice(`Sync error: ${message}`, 5000);
 
-                    if (isLikelyCorsOrNetworkErrorMessage(message)) {
-                        new Notice('Sync stopped. Check cors settings and sync URL.', 7000);
-                        this.runInBackground(() => this.pouchDB?.stopSync(), 'Failed to stop sync after network/CORS error:', false);
+                    const status = getErrorStatus(err);
+                    if (status === 401 || status === 403 || status === 404) {
+                        new Notice('Sync stopped due to authentication or missing database. Check sync settings.', 7000);
+                        this.runInBackground(() => this.pouchDB?.stopSync(), 'Failed to stop sync after fatal error:', false);
                     }
                 });
 
@@ -136,6 +161,17 @@ export class DataManager {
     async stopSync() {
         if (this.pouchDB) {
             await this.pouchDB.stopSync();
+        }
+    }
+
+    async shutdown() {
+        this.saveFailureNotice?.hide();
+        this.saveFailureNotice = null;
+        await this.stopSync();
+        await Promise.allSettled(this.backgroundTasks);
+        await this.saveQueue;
+        if (this.pouchDB) {
+            await this.pouchDB.close();
         }
     }
 
@@ -177,7 +213,7 @@ export class DataManager {
         const pending = Promise.resolve().then(async () => {
             if (!this.pouchDB) return;
             for (;;) {
-                await Promise.all(this.backgroundTasks);
+                await Promise.allSettled(this.backgroundTasks);
                 if (this.databaseError) throw new Error('Retry saving local progress before applying sync changes.');
                 const revision = this.reviewRevision;
                 const syncRevision = this.syncRevision;
@@ -193,7 +229,7 @@ export class DataManager {
                 const removed = this.reviewHistory.filter(log => !newKeys.has(`${log.cardId}|${log.timestamp}`)).reduce((sum, log) => sum + logXp(log), 0);
                 const totalXp = Math.max(0, this.plugin.settings.gamification.totalXp + gained - removed);
                 this.fsrsDataStore = states;
-                this.reviewHistory = logs.reverse();
+                this.reviewHistory = logs.slice().sort((a, b) => a.timestamp - b.timestamp);
                 this.firstReviewAt = null;
                 this.undoStack = [];
                 for (const card of this.cards.values()) card.fsrsData = states[card.id];
@@ -220,7 +256,7 @@ export class DataManager {
 
         this.fsrsDataStore = await this.pouchDB.getAllCardStates();
 
-        this.reviewHistory = (await this.pouchDB.getReviewHistory()).reverse();
+        this.reviewHistory = (await this.pouchDB.getReviewHistory()).slice().sort((a, b) => a.timestamp - b.timestamp);
         this.firstReviewAt = null;
 
         console.debug(`Loaded ${Object.keys(this.fsrsDataStore).length} cards and ${this.reviewHistory.length} reviews from PouchDB`);
@@ -236,7 +272,7 @@ export class DataManager {
             if (card.last_review) card.last_review = new Date(card.last_review);
         }
         this.fsrsDataStore = cardData;
-        this.reviewHistory = data?.reviewHistory || [];
+        this.reviewHistory = (data?.reviewHistory || []).slice().sort((a, b) => a.timestamp - b.timestamp);
         this.firstReviewAt = null;
     }
 
@@ -291,7 +327,7 @@ export class DataManager {
     }
 
     private async retrySaveProgress(): Promise<void> {
-        await Promise.all(this.backgroundTasks);
+        await Promise.allSettled(this.backgroundTasks);
         if (this.databaseError && this.pouchDB) {
             const states = Object.entries(this.fsrsDataStore).map(([cardId, fsrs]) => {
                 const card = this.cards.get(cardId);
@@ -317,7 +353,7 @@ export class DataManager {
 
     private async importBackupProgress(content: BackupContent): Promise<{ cards: number; matched: number; reviews: number; skipped: number }> {
         this.reviewRevision++;
-        await Promise.all(this.backgroundTasks);
+        await Promise.allSettled(this.backgroundTasks);
         const states: Array<{ cardId: string; deckId: string; filePath: string; fsrs: FSRSData }> = [];
         let matched = 0;
         for (const [cardId, data] of Object.entries(content.cardData)) {
@@ -329,12 +365,30 @@ export class DataManager {
             if (card) {
                 card.fsrsData = data;
                 matched++;
+            } else if (cardId.startsWith('note::')) {
+                const notePath = cardId.slice(6);
+                const note = this.noteReviews.get(notePath);
+                if (note) {
+                    note.fsrsData = data;
+                    matched++;
+                }
             }
-            states.push({ cardId, deckId: card?.deckId ?? '', filePath: card?.filePath ?? '', fsrs: data });
+            states.push({
+                cardId,
+                deckId: card?.deckId ?? '',
+                filePath: card?.filePath ?? (cardId.startsWith('note::') ? cardId.slice(6) : ''),
+                fsrs: data,
+            });
         }
 
         const known = new Set(this.reviewHistory.map(log => `${log.cardId}|${log.timestamp}`));
-        const logs = content.reviewHistory.filter(log => !known.has(`${log.cardId}|${log.timestamp}`));
+        const logs: ReviewLog[] = [];
+        for (const log of content.reviewHistory) {
+            const key = `${log.cardId}|${log.timestamp}`;
+            if (known.has(key)) continue;
+            known.add(key);
+            logs.push(log);
+        }
         if (logs.length > 0) {
             this.reviewHistory = [...this.reviewHistory, ...logs].sort((a, b) => a.timestamp - b.timestamp);
             this.firstReviewAt = null;
@@ -344,6 +398,7 @@ export class DataManager {
         if (g && g.totalCardsReviewed > this.plugin.settings.gamification.totalCardsReviewed) {
             Object.assign(this.plugin.settings.gamification, g);
         }
+        this.reconcileGamification();
 
         if (this.plugin.settings.usePouchDB && this.pouchDB) {
             await this.pouchDB.importData(states, logs);
@@ -364,7 +419,11 @@ export class DataManager {
         this.noteReviews.clear();
         this.fileMtimes.clear();
         for (const file of this.plugin.app.vault.getMarkdownFiles()) {
-            await this.updateFile(file);
+            try {
+                await this.updateFile(file);
+            } catch (error: unknown) {
+                console.error(`Failed to index file ${file.path}:`, error);
+            }
         }
         this.recalculateAllDeckStats();
         console.debug(`FSRS: Index complete. Found ${this.decks.size} decks and ${this.cards.size} cards.`);
@@ -374,7 +433,7 @@ export class DataManager {
         return cyrb53hex(path);
     }
 
-    private hasTag(cache: CachedMetadata | null | undefined, tagWithHash: string): boolean {
+    public hasTag(cache: CachedMetadata | null | undefined, tagWithHash: string): boolean {
         if (!cache) return false;
         const normalized = tagWithHash.toLowerCase();
         const bareTag = normalized.startsWith('#') ? normalized.slice(1) : normalized;
@@ -510,18 +569,24 @@ export class DataManager {
         let stateChanged = false;
 
         if (isDeck) {
+            const rawContent = await this.plugin.app.vault.read(file);
+            if (typeof this.plugin.app.vault.getAbstractFileByPath === 'function'
+                && this.plugin.app.vault.getAbstractFileByPath(file.path) !== file) {
+                return false;
+            }
             this.dropDeckCards(deckId);
             const frontmatter = isRecord(cache?.frontmatter) ? cache.frontmatter : null;
             const title = frontmatter && typeof frontmatter.title === 'string' ? frontmatter.title : file.basename;
             const settings = this.parseDeckSettings(frontmatter);
             const newDeck: Deck = { id: deckId, title, filePath: file.path, cardIds: new Set(), stats: { new: 0, due: 0, learning: 0 }, settings };
-            const content = await this.plugin.app.vault.read(file);
+            const content = rawContent.replace(/\r\n/g, '\n');
             const lines = content.split('\n');
             const breadcrumbs = this.buildHeadingBreadcrumbs(lines);
+            const ignoredLines = this.computeIgnoredLines(lines);
 
-            const inBasicCard = this.parseBasicCards(content, lines, breadcrumbs, file.path, deckId, newDeck);
-            this.parseSingleLineCards(lines, breadcrumbs, file.path, deckId, newDeck, inBasicCard);
-            this.parseClozeCards(content, lines, breadcrumbs, file.path, deckId, newDeck, inBasicCard);
+            const inBasicCard = this.parseBasicCards(content, lines, breadcrumbs, file.path, deckId, newDeck, ignoredLines);
+            this.parseSingleLineCards(lines, breadcrumbs, file.path, deckId, newDeck, inBasicCard, ignoredLines);
+            this.parseClozeCards(content, lines, breadcrumbs, file.path, deckId, newDeck, inBasicCard, ignoredLines);
 
             if (newDeck.cardIds.size > 0) this.decks.set(deckId, newDeck);
             stateChanged = true;
@@ -586,27 +651,25 @@ export class DataManager {
         let requestRetention: number | undefined;
 
         const rawNew = frontmatter.newCardsPerDay ?? frontmatter['new-cards-per-day'] ?? frontmatter.new_cards_per_day ?? frontmatter.newLimit;
-        if (typeof rawNew === 'number' && rawNew >= 0) {
+        if (typeof rawNew === 'number' && Number.isFinite(rawNew) && Number.isInteger(rawNew) && rawNew >= 0) {
             newCardsPerDay = rawNew;
-        } else if (typeof rawNew === 'string') {
-            const parsed = parseInt(rawNew, 10);
-            if (!isNaN(parsed) && parsed >= 0) newCardsPerDay = parsed;
+        } else if (typeof rawNew === 'string' && /^\d+$/.test(rawNew.trim())) {
+            newCardsPerDay = parseInt(rawNew.trim(), 10);
         }
 
         const rawReviews = frontmatter.reviewsPerDay ?? frontmatter['reviews-per-day'] ?? frontmatter.reviews_per_day ?? frontmatter.reviewLimit;
-        if (typeof rawReviews === 'number' && rawReviews >= 0) {
+        if (typeof rawReviews === 'number' && Number.isFinite(rawReviews) && Number.isInteger(rawReviews) && rawReviews >= 0) {
             reviewsPerDay = rawReviews;
-        } else if (typeof rawReviews === 'string') {
-            const parsed = parseInt(rawReviews, 10);
-            if (!isNaN(parsed) && parsed >= 0) reviewsPerDay = parsed;
+        } else if (typeof rawReviews === 'string' && /^\d+$/.test(rawReviews.trim())) {
+            reviewsPerDay = parseInt(rawReviews.trim(), 10);
         }
 
         const rawRetention = frontmatter.requestRetention ?? frontmatter['request-retention'] ?? frontmatter.request_retention ?? frontmatter.retention ?? frontmatter['fsrs-retention'];
-        if (typeof rawRetention === 'number' && rawRetention > 0 && rawRetention < 1) {
+        if (typeof rawRetention === 'number' && Number.isFinite(rawRetention) && rawRetention > 0 && rawRetention < 1) {
             requestRetention = rawRetention;
         } else if (typeof rawRetention === 'string') {
             const parsed = parseFloat(rawRetention);
-            if (!isNaN(parsed) && parsed > 0 && parsed < 1) requestRetention = parsed;
+            if (Number.isFinite(parsed) && parsed > 0 && parsed < 1) requestRetention = parsed;
         }
 
         if (newCardsPerDay === undefined && reviewsPerDay === undefined && requestRetention === undefined) {
@@ -629,9 +692,72 @@ export class DataManager {
         return this.fsrs;
     }
 
-    private parseSingleLineCards(lines: string[], breadcrumbs: (string | undefined)[], filePath: string, deckId: string, newDeck: Deck, inBasicCard?: boolean[]) {
+    private computeIgnoredLines(lines: string[]): boolean[] {
+        const ignored = new Array<boolean>(lines.length).fill(false);
+        let inFrontmatter = false;
+        let inCodeFence: string | null = null;
+        let inMathBlock = false;
+
+        for (let i = 0; i < lines.length; i++) {
+            const trimmed = lines[i].trim();
+
+            if (i === 0 && trimmed === '---') {
+                inFrontmatter = true;
+                ignored[i] = true;
+                continue;
+            }
+            if (inFrontmatter) {
+                ignored[i] = true;
+                if (trimmed === '---') {
+                    inFrontmatter = false;
+                }
+                continue;
+            }
+
+            if (inCodeFence) {
+                ignored[i] = true;
+                if (trimmed.startsWith(inCodeFence)) {
+                    inCodeFence = null;
+                }
+                continue;
+            }
+
+            if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
+                inCodeFence = trimmed.slice(0, 3);
+                ignored[i] = true;
+                continue;
+            }
+
+            if (inMathBlock) {
+                ignored[i] = true;
+                if (trimmed.startsWith('$$') || trimmed.endsWith('$$')) {
+                    inMathBlock = false;
+                }
+                continue;
+            }
+
+            if (trimmed.startsWith('$$')) {
+                ignored[i] = true;
+                if (trimmed.length === 2 || !trimmed.endsWith('$$')) {
+                    inMathBlock = true;
+                }
+            }
+        }
+
+        return ignored;
+    }
+
+    private uniqueCardId(baseId: string, newDeck: Deck): string {
+        if (!newDeck.cardIds.has(baseId)) return baseId;
+        let suffix = 2;
+        while (newDeck.cardIds.has(`${baseId}~${suffix}`)) suffix++;
+        return `${baseId}~${suffix}`;
+    }
+
+    private parseSingleLineCards(lines: string[], breadcrumbs: (string | undefined)[], filePath: string, deckId: string, newDeck: Deck, inBasicCard?: boolean[], ignoredLines?: boolean[]) {
         for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
             if (inBasicCard && inBasicCard[lineIdx]) continue;
+            if (ignoredLines && ignoredLines[lineIdx]) continue;
             const line = lines[lineIdx];
             const trimmed = line.trim();
             if (!trimmed) continue;
@@ -642,14 +768,17 @@ export class DataManager {
             // Skip lines that contain cloze syntax (==c#::)
             if (/==c\d+::/.test(trimmed)) continue;
 
+            // Ignore :: inside inline code spans when detecting single-line cards
+            if (!stripInlineCode(trimmed).includes('::')) continue;
+
             // Extract optional block ID from end of line: ^identifier
             const blockIdMatch = trimmed.match(/\s+\^([a-zA-Z0-9-]+)\s*$/);
             const blockId = blockIdMatch ? blockIdMatch[1] : null;
             let cardText = blockIdMatch ? trimmed.slice(0, blockIdMatch.index).trim() : trimmed;
 
-            // Detect ?type flag and strip it
-            const isTypeIn = /\?type\b/.test(cardText);
-            cardText = cardText.replace(/\?type\b\s*/g, '').trim();
+            // Detect ?type flag at end/start and strip it
+            const isTypeIn = /(?:^|\s)\?type(?:\s|$)/.test(cardText);
+            cardText = cardText.replace(/(?:^|\s)\?type(?=\s|$)/g, ' ').trim();
 
             // Reversed single-line: Q:::A
             const reversedMatch = cardText.match(/^([^:].*?):::(.*)$/);
@@ -659,9 +788,10 @@ export class DataManager {
                 if (!front || !back) continue;
 
                 const rType = isTypeIn ? 'typein' : 'reversed';
-                const cardId = blockId
+                const rawCardId = blockId
                     ? `${deckId}::${blockId}`
                     : cyrb53hex(`${filePath}::${trimmed}::${rType}`);
+                const cardId = this.uniqueCardId(rawCardId, newDeck);
                 const card: Card = {
                     id: cardId,
                     deckId,
@@ -686,9 +816,10 @@ export class DataManager {
                 if (!front || !back) continue;
 
                 const bType = isTypeIn ? 'typein' : 'basic';
-                const cardId = blockId
+                const rawCardId = blockId
                     ? `${deckId}::${blockId}`
                     : cyrb53hex(`${filePath}::${trimmed}`);
+                const cardId = this.uniqueCardId(rawCardId, newDeck);
                 const card: Card = {
                     id: cardId,
                     deckId,
@@ -706,7 +837,7 @@ export class DataManager {
         }
     }
 
-    private parseBasicCards(content: string, lines: string[], breadcrumbs: (string | undefined)[], filePath: string, deckId: string, newDeck: Deck): boolean[] {
+    private parseBasicCards(content: string, lines: string[], breadcrumbs: (string | undefined)[], filePath: string, deckId: string, newDeck: Deck, ignoredLines?: boolean[]): boolean[] {
         const inBasicCard = new Array<boolean>(lines.length).fill(false);
         const cardBlocks: Array<{ startLine: number; endLine: number; lines: string[] }> = [];
 
@@ -716,6 +847,10 @@ export class DataManager {
         for (let i = 0; i < lines.length; i++) {
             const line = lines[i];
             const trimmed = line.trim();
+
+            if (currentStart === -1 && ignoredLines && ignoredLines[i]) {
+                continue;
+            }
 
             if (/^---\s*card\s*---/i.test(trimmed)) {
                 if (currentStart !== -1) {
@@ -759,23 +894,24 @@ export class DataManager {
                 backPart = backPart.slice(0, endMatch.index);
             }
 
-            const isTypeIn = /\?type\b/.test(frontPart);
-            const cleanFront = frontPart.replace(/\?type\b\s*/g, '').trim();
+            const isTypeIn = /(?:^|\s)\?type(?:\s|$)/.test(frontPart);
+            const cleanFront = frontPart.replace(/(?:^|\s)\?type(?=\s|$)/g, ' ').trim();
 
-            const blockIdMatch = cleanFront.match(/\^([a-zA-Z0-9-]+)\s*$/m);
-            let cardId: string;
+            const blockIdMatch = cleanFront.match(/(?:^|\s)\^([a-zA-Z0-9-]+)\s*$/m);
+            let rawCardId: string;
             let front = cleanFront.trim();
 
             if (blockIdMatch) {
-                cardId = `${deckId}::${blockIdMatch[1]}`;
-                front = cleanFront.replace(/\^([a-zA-Z0-9-]+)\s*$/m, '').trim();
+                rawCardId = `${deckId}::${blockIdMatch[1]}`;
+                front = cleanFront.replace(/(?:^|\s)\^([a-zA-Z0-9-]+)\s*$/m, '').trim();
             } else {
-                cardId = cyrb53hex(filePath + '::' + front);
+                rawCardId = cyrb53hex(filePath + '::' + front);
             }
 
             const back = backPart.trim();
             if (!front || !back) continue;
 
+            const cardId = this.uniqueCardId(rawCardId, newDeck);
             const context = breadcrumbs[block.startLine] ?? this.findCardContext(content, breadcrumbs, blockText);
 
             const card: Card = {
@@ -796,13 +932,13 @@ export class DataManager {
         return inBasicCard;
     }
 
-    private parseClozeCards(content: string, lines: string[], breadcrumbs: (string | undefined)[], filePath: string, deckId: string, newDeck: Deck, inBasicCard?: boolean[]) {
+    private parseClozeCards(content: string, lines: string[], breadcrumbs: (string | undefined)[], filePath: string, deckId: string, newDeck: Deck, inBasicCard?: boolean[], ignoredLines?: boolean[]) {
         const nonBasicParagraphs: Array<{ text: string; startLine: number }> = [];
         let curParaLines: string[] = [];
         let curParaStart = -1;
 
         for (let i = 0; i < lines.length; i++) {
-            if (inBasicCard && inBasicCard[i]) {
+            if ((inBasicCard && inBasicCard[i]) || (ignoredLines && ignoredLines[i])) {
                 if (curParaLines.length > 0) {
                     nonBasicParagraphs.push({ text: curParaLines.join('\n'), startLine: curParaStart });
                     curParaLines = [];
@@ -833,19 +969,20 @@ export class DataManager {
 
             if (clozes.length === 0) continue;
 
-            const blockIdMatch = paragraph.match(/\^([a-zA-Z0-9-]+)\s*$/);
+            const blockIdMatch = paragraph.match(/(?:^|\s)\^([a-zA-Z0-9-]+)\s*$/);
             const context = breadcrumbs[startLine] ?? this.findCardContext(content, breadcrumbs, paragraph);
 
             // Deduplicate cloze numbers (e.g. multiple ==c1::...== share the same card)
             const clozeNumbers = [...new Set(clozes.map(m => m[1]))];
 
             clozeNumbers.forEach(clozeNum => {
-                let cardId: string;
+                let rawCardId: string;
                 if (blockIdMatch) {
-                    cardId = `${deckId}::${blockIdMatch[1]}-${clozeNum}`;
+                    rawCardId = `${deckId}::${blockIdMatch[1]}-${clozeNum}`;
                 } else {
-                    cardId = cyrb53hex(`${filePath}::${paragraph}::${clozeNum}`);
+                    rawCardId = cyrb53hex(`${filePath}::${paragraph}::${clozeNum}`);
                 }
+                const cardId = this.uniqueCardId(rawCardId, newDeck);
 
                 const front = paragraph.replace(/==c(\d+)::(.*?)==/gs, (_match: string, num: string, body: string): string => {
                     const colonIdx = body.indexOf('::');
@@ -923,7 +1060,7 @@ export class DataManager {
         }
         for (const id of ids) delete this.fsrsDataStore[id];
         this.undoStack = this.undoStack.filter(entry => !matches(entry.card.filePath));
-        await Promise.all(this.backgroundTasks);
+        await Promise.allSettled(this.backgroundTasks);
         try {
             if (this.pouchDB) {
                 const removed = await this.pouchDB.deleteFileStates(path, [...ids]);
@@ -940,17 +1077,19 @@ export class DataManager {
     }
 
     private collectCardIds(content: string, filePath: string): string[] {
+        const normalized = content.replace(/\r\n/g, '\n');
         const deckId = this.getDeckId(filePath);
         const scratch: Deck = { id: deckId, title: '', filePath, cardIds: new Set(), stats: { new: 0, due: 0, learning: 0 } };
-        const lines = content.split('\n');
+        const lines = normalized.split('\n');
         const breadcrumbs = this.buildHeadingBreadcrumbs(lines);
+        const ignoredLines = this.computeIgnoredLines(lines);
 
         const realCards = this.cards;
         this.cards = new Map();
         try {
-            const inBasicCard = this.parseBasicCards(content, lines, breadcrumbs, filePath, deckId, scratch);
-            this.parseSingleLineCards(lines, breadcrumbs, filePath, deckId, scratch, inBasicCard);
-            this.parseClozeCards(content, lines, breadcrumbs, filePath, deckId, scratch, inBasicCard);
+            const inBasicCard = this.parseBasicCards(normalized, lines, breadcrumbs, filePath, deckId, scratch, ignoredLines);
+            this.parseSingleLineCards(lines, breadcrumbs, filePath, deckId, scratch, inBasicCard, ignoredLines);
+            this.parseClozeCards(normalized, lines, breadcrumbs, filePath, deckId, scratch, inBasicCard, ignoredLines);
         } finally {
             this.cards = realCards;
         }
@@ -989,6 +1128,12 @@ export class DataManager {
             const newId = idMap.get(log.cardId);
             if (newId) log.cardId = newId;
         }
+        for (const entry of this.undoStack) {
+            const newId = idMap.get(entry.card.id);
+            if (newId) {
+                entry.card = { ...entry.card, id: newId, deckId: this.getDeckId(file.path), filePath: file.path };
+            }
+        }
         this.firstReviewAt = null;
 
         if (this.plugin.settings.usePouchDB && this.pouchDB) {
@@ -1002,7 +1147,7 @@ export class DataManager {
 
     private async renameDeckProgress(file: TFile, oldPath: string): Promise<void> {
         this.reviewRevision++;
-        await Promise.all(this.backgroundTasks);
+        await Promise.allSettled(this.backgroundTasks);
         const oldDeckId = this.getDeckId(oldPath);
         await this.rekeyRenamedFile(file, oldPath);
         this.removeDeck(oldDeckId, false);
@@ -1090,11 +1235,18 @@ export class DataManager {
     }
 
     private getReviewedTodayCount(deckId: string): number {
-        let count = 0;
+        const todayStart = new Date();
+        todayStart.setHours(0, 0, 0, 0);
+        const todayMs = todayStart.getTime();
+        const firstReviewAt = this.getFirstReviewAt();
+        const seen = new Set<string>();
         for (const log of this.getTodayLogs()) {
-            if (this.cards.get(log.cardId)?.deckId === deckId) count++;
+            if (this.cards.get(log.cardId)?.deckId !== deckId) continue;
+            const first = firstReviewAt.get(log.cardId);
+            if (first !== undefined && first >= todayMs) continue;
+            seen.add(log.cardId);
         }
-        return count;
+        return seen.size;
     }
 
     areSiblings(cardA: Card, cardB: Card): boolean {
@@ -1105,9 +1257,9 @@ export class DataManager {
             return true;
         }
 
-        if (cardA.id.includes('::') && cardB.id.includes('::')) {
-            const baseA = cardA.id.replace(/-\d+$/, '');
-            const baseB = cardB.id.replace(/-\d+$/, '');
+        if (cardA.type === 'cloze' && cardB.type === 'cloze' && cardA.id.includes('::') && cardB.id.includes('::')) {
+            const baseA = cardA.id.replace(/-\d+(?:~\d+)?$/, '');
+            const baseB = cardB.id.replace(/-\d+(?:~\d+)?$/, '');
             if (baseA === baseB) return true;
         }
 
@@ -1153,32 +1305,35 @@ export class DataManager {
         const reviewsRemaining = Math.max(0, deckMaxReviews - this.getReviewedTodayCount(deckId));
         const newCardsRemaining = Math.max(0, deckMaxNew - newIntroducedToday);
 
-        const candidateCards = [
-            ...dueCards.slice(0, reviewsRemaining),
-            ...newCards.slice(0, newCardsRemaining),
-        ];
-
         if (!this.plugin.settings.burySiblings) {
-            return candidateCards;
+            return [
+                ...dueCards.slice(0, reviewsRemaining),
+                ...newCards.slice(0, newCardsRemaining),
+            ];
         }
 
-        const reviewedTodayLogs = this.getTodayLogs();
-        const reviewedTodayCards = reviewedTodayLogs
+        const reviewedTodayCards = this.getTodayLogs()
             .map(l => this.cards.get(l.cardId))
             .filter((c): c is Card => c !== undefined);
 
-        const finalQueue: Card[] = [];
-        for (const card of candidateCards) {
-            const hasReviewedSibling = reviewedTodayCards.some(s => this.areSiblings(card, s));
-            if (hasReviewedSibling) continue;
-
-            const hasQueueSibling = finalQueue.some(q => this.areSiblings(card, q));
-            if (hasQueueSibling) continue;
-
-            finalQueue.push(card);
+        const selectedDue: Card[] = [];
+        for (const card of dueCards) {
+            if (selectedDue.length >= reviewsRemaining) break;
+            if (reviewedTodayCards.some(s => this.areSiblings(card, s))) continue;
+            if (selectedDue.some(q => this.areSiblings(card, q))) continue;
+            selectedDue.push(card);
         }
 
-        return finalQueue;
+        const selectedNew: Card[] = [];
+        for (const card of newCards) {
+            if (selectedNew.length >= newCardsRemaining) break;
+            if (reviewedTodayCards.some(s => this.areSiblings(card, s))) continue;
+            if (selectedDue.some(q => this.areSiblings(card, q))) continue;
+            if (selectedNew.some(q => this.areSiblings(card, q))) continue;
+            selectedNew.push(card);
+        }
+
+        return [...selectedDue, ...selectedNew];
     }
 
     getFolderReviewQueue(path: string): Card[] {
@@ -1251,32 +1406,30 @@ export class DataManager {
     updateCard(card: Card, rating: Rating) {
         this.reviewRevision++;
         const now = new Date();
+        const timestamp = this.nextLogTimestamp(now.getTime());
         this.undoStack.push({
             card,
             previous: this.fsrsDataStore[card.id],
-            timestamp: now.getTime(),
+            timestamp,
             gamification: { ...this.plugin.settings.gamification },
         });
         if (this.undoStack.length > 100) this.undoStack.shift();
-        const fsrsCard = card.fsrsData || {
-            due: now, stability: 0, difficulty: 0, elapsed_days: 0,
-            scheduled_days: 0, reps: 0, lapses: 0, state: State.New, learning_steps: 0,
-        };
+        const fsrsCard: FSRSData = card.fsrsData ?? createEmptyCard<FSRSCard>(now);
         const fsrs = this.getFsrsForCard(card);
         const schedulingCards = fsrs.repeat(fsrsCard, now);
         const newFsrsData = schedulingCards[rating as Exclude<Rating, Rating.Manual>].card;
         this.fsrsDataStore[card.id] = newFsrsData;
         card.fsrsData = newFsrsData;
 
-        const reviewLog: ReviewLog = { cardId: card.id, timestamp: now.getTime(), rating };
+        const reviewLog: ReviewLog = { cardId: card.id, timestamp, rating };
         this.reviewHistory.push(reviewLog);
         reviewLog.xp = this.updateGamification(now, rating, newFsrsData);
-        if (this.firstReviewAt && !this.firstReviewAt.has(card.id)) this.firstReviewAt.set(card.id, now.getTime());
+        if (this.firstReviewAt && !this.firstReviewAt.has(card.id)) this.firstReviewAt.set(card.id, timestamp);
 
         if (this.plugin.settings.usePouchDB && this.pouchDB) {
             const db = this.pouchDB;
             this.runInBackground(() => db.saveCardState(card.id, card.deckId, card.filePath, newFsrsData), 'Failed to save card state:');
-            this.runInBackground(() => db.addReviewLog(card.id, now.getTime(), rating, reviewLog.xp), 'Failed to save review log:');
+            this.runInBackground(() => db.addReviewLog(card.id, timestamp, rating, reviewLog.xp), 'Failed to save review log:');
         }
 
         this.saveInBackground();
@@ -1313,10 +1466,10 @@ export class DataManager {
             g.longestStreak = g.currentStreak;
         }
 
-        // XP: base 10 × rating multiplier × interval multiplier
+        // XP: base 10 × rating multiplier × interval multiplier (at least 1x)
         const ratingMult = rating === Rating.Again ? 1 : rating === Rating.Hard ? 2 : rating === Rating.Good ? 3 : 4;
         const intervalDays = Math.max(fsrsData.scheduled_days || 0, 1);
-        const xpGained = Math.round(10 * ratingMult * Math.min(intervalDays / 7, 3));
+        const xpGained = Math.round(10 * ratingMult * Math.max(1, Math.min(intervalDays / 7, 3)));
         g.totalXp += xpGained;
 
         // Total cards reviewed
@@ -1400,7 +1553,7 @@ export class DataManager {
                     break;
                 }
             }
-            g.currentStreak = Math.max(g.currentStreak, currentStreak);
+            g.currentStreak = currentStreak;
         }
 
         if (g.currentStreak > g.longestStreak) g.longestStreak = g.currentStreak;
@@ -1412,10 +1565,7 @@ export class DataManager {
 
     getNextReviewIntervals(card: Card): Record<number, string> {
         const now = new Date();
-        const fsrsCard = card.fsrsData || {
-            due: now, stability: 0, difficulty: 0, elapsed_days: 0,
-            scheduled_days: 0, reps: 0, lapses: 0, state: State.New, learning_steps: 0,
-        };
+        const fsrsCard: FSRSData = card.fsrsData ?? createEmptyCard<FSRSCard>(now);
         const fsrs = this.getFsrsForCard(card);
         const schedulingCards = fsrs.repeat(fsrsCard, now);
         const formatInterval = (days: number): string => {
@@ -1439,8 +1589,10 @@ export class DataManager {
         const activity: number[] = Array.from({ length: 30 }, () => 0);
 
         this.reviewHistory.forEach((log) => {
-            const daysAgo = Math.floor((now.getTime() - log.timestamp) / (1000 * 60 * 60 * 24));
-            if (daysAgo < 30) {
+            const logDate = new Date(log.timestamp);
+            const logDayStart = new Date(logDate.getFullYear(), logDate.getMonth(), logDate.getDate()).getTime();
+            const daysAgo = Math.round((todayStart - logDayStart) / (1000 * 60 * 60 * 24));
+            if (daysAgo >= 0 && daysAgo < 30) {
                 activity[29 - daysAgo]++;
             }
         });
@@ -1453,7 +1605,7 @@ export class DataManager {
 
         for (const card of this.cards.values()) {
             const data = this.fsrsDataStore[card.id];
-            if (!data) {
+            if (!data || data.state === State.New) {
                 continue;
             }
 
@@ -1465,10 +1617,12 @@ export class DataManager {
                 forecast[daysForward]++;
             }
 
-            if (data.stability >= 21) {
-                mature++;
-            } else if (data.state === State.Review) {
-                young++;
+            if (data.state === State.Review) {
+                if (data.stability >= 21) {
+                    mature++;
+                } else {
+                    young++;
+                }
             } else {
                 learning++;
             }
@@ -1504,6 +1658,7 @@ export class DataManager {
         const dailyBuckets = new Map<string, { predictedSum: number; actualSum: number; count: number }>();
         const byCard = new Map<string, { timestamp: number; rating: Rating }[]>();
         for (const log of this.reviewHistory) {
+            if (log.cardId.startsWith('note::')) continue;
             if (!byCard.has(log.cardId)) byCard.set(log.cardId, []);
             byCard.get(log.cardId)!.push({ timestamp: log.timestamp, rating: log.rating });
         }
@@ -1514,7 +1669,7 @@ export class DataManager {
 
             for (let i = 0; i < reviews.length; i++) {
                 const review = reviews[i];
-                const dateKey = new Date(review.timestamp).toISOString().slice(0, 10);
+                const dateKey = this.toLocalDateString(new Date(review.timestamp));
 
                 if (!dailyBuckets.has(dateKey)) {
                     dailyBuckets.set(dateKey, { predictedSum: 0, actualSum: 0, count: 0 });
@@ -1556,13 +1711,13 @@ export class DataManager {
         const heatmapData: { date: string; count: number }[] = [];
         const dayCounts = new Map<string, number>();
         for (const log of this.reviewHistory) {
-            const date = new Date(log.timestamp).toISOString().slice(0, 10);
+            const date = this.toLocalDateString(new Date(log.timestamp));
             dayCounts.set(date, (dayCounts.get(date) || 0) + 1);
         }
         for (let i = 364; i >= 0; i--) {
             const d = new Date(now);
             d.setDate(d.getDate() - i);
-            const date = d.toISOString().slice(0, 10);
+            const date = this.toLocalDateString(d);
             heatmapData.push({ date, count: dayCounts.get(date) || 0 });
         }
 
@@ -1620,7 +1775,7 @@ export class DataManager {
     private async resetProgress(): Promise<void> {
         console.debug('Nuclear option: Resetting all card progress...');
 
-        await Promise.all(this.backgroundTasks);
+        await Promise.allSettled(this.backgroundTasks);
         if (this.plugin.settings.usePouchDB && this.pouchDB) {
             await this.pouchDB.clearReviewProgress();
         }
@@ -1668,11 +1823,9 @@ export class DataManager {
     rateNote(filePath: string, rating: Rating) {
         this.reviewRevision++;
         const now = new Date();
+        const timestamp = this.nextLogTimestamp(now.getTime());
         const existing = this.noteReviews.get(filePath);
-        const fsrsCard = existing?.fsrsData || {
-            due: now, stability: 0, difficulty: 0, elapsed_days: 0,
-            scheduled_days: 0, reps: 0, lapses: 0, state: State.New, learning_steps: 0,
-        };
+        const fsrsCard: FSRSData = existing?.fsrsData ?? createEmptyCard<FSRSCard>(now);
         const schedulingCards = this.fsrs.repeat(fsrsCard, now);
         const newFsrsData = schedulingCards[rating as Exclude<Rating, Rating.Manual>].card;
 
@@ -1680,14 +1833,14 @@ export class DataManager {
         this.fsrsDataStore[noteKey] = newFsrsData;
         this.noteReviews.set(filePath, { filePath, fsrsData: newFsrsData });
 
-        const reviewLog: ReviewLog = { cardId: noteKey, timestamp: now.getTime(), rating };
+        const reviewLog: ReviewLog = { cardId: noteKey, timestamp, rating };
         this.reviewHistory.push(reviewLog);
         reviewLog.xp = this.updateGamification(now, rating, newFsrsData);
 
         if (this.plugin.settings.usePouchDB && this.pouchDB) {
             const db = this.pouchDB;
             this.runInBackground(() => db.saveCardState(noteKey, '', filePath, newFsrsData), 'Failed to save note review state:');
-            this.runInBackground(() => db.addReviewLog(noteKey, now.getTime(), rating, reviewLog.xp), 'Failed to save note review log:');
+            this.runInBackground(() => db.addReviewLog(noteKey, timestamp, rating, reviewLog.xp), 'Failed to save note review log:');
         }
 
         this.saveInBackground();

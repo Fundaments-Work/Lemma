@@ -37,7 +37,9 @@ function forgettingCurve(elapsed: number, stability: number): number {
 }
 
 function initStability(g: number, w: number[]): number {
-    return Math.max(w[g], 0.01);
+    // g is 1-based Rating: 1=Again, 2=Hard, 3=Good, 4=Easy -> w[0..3]
+    const idx = Math.min(Math.max(Math.round(g) - 1, 0), 3);
+    return Math.max(w[idx], 0.01);
 }
 
 function initDifficulty(g: number, w: number[]): number {
@@ -73,7 +75,7 @@ function nextForgetStability(d: number, s: number, r: number, w: number[]): numb
 }
 
 function nextShortTermStability(s: number, g: number, w: number[]): number {
-    // g is rating index: 0=Again, 1=Hard, 2=Good, 3=Easy
+    // g is 1-based Rating: 1=Again, 2=Hard, 3=Good, 4=Easy
     const sinc = Math.exp(w[17] * (g - 3 + w[18]));
     const clampedSinc = g >= 3 ? Math.max(sinc, 1) : sinc;
     return s * clampedSinc;
@@ -90,7 +92,7 @@ function nextState(state: FsrsState | null, g: number, deltaDays: number, w: num
 
     const r = forgettingCurve(deltaDays, state.stability);
 
-    if (g === 0) { // Again
+    if (g === 1) { // Rating.Again
         return {
             stability: nextForgetStability(state.difficulty, state.stability, r, w),
             difficulty: nextDifficulty(state.difficulty, g, w),
@@ -111,13 +113,17 @@ function nextState(state: FsrsState | null, g: number, deltaDays: number, w: num
 }
 
 function ratingToRecall(rating: number): number {
-    return rating === 0 || rating === 1 ? 0 : 1; // 0=Again, 1=Hard → forget; 2=Good, 3=Easy → recall
+    // Rating.Again (1) is a lapse (0); Hard (2), Good (3), Easy (4) are recall (1)
+    return rating <= 1 ? 0 : 1;
 }
 
 export function buildSequences(events: ReviewEvent[]): CardSequence[] {
     const byCard = new Map<string, { timestamp: number; rating: Rating }[]>();
 
     for (const ev of events) {
+        if (ev.cardId.startsWith('note::')) continue;
+        const ratingNum = Number(ev.rating);
+        if (ratingNum < 1 || ratingNum > 4) continue;
         if (!byCard.has(ev.cardId)) {
             byCard.set(ev.cardId, []);
         }
@@ -176,7 +182,7 @@ export function computeLossForWeights(
                 count++;
             }
 
-            const ratingIndex = rating === 0 ? 0 : rating === 1 ? 1 : rating === 2 ? 2 : 3;
+            const ratingIndex = Math.min(Math.max(Math.round(rating), 1), 4);
             state = nextState(state, ratingIndex, deltaDays, w);
         }
     }
@@ -194,10 +200,33 @@ export function computeLossForWeights(
     return totalLoss / count + penalty / count;
 }
 
+const WEIGHT_BOUNDS: ReadonlyArray<readonly [number, number]> = [
+    [0.01, 100], // w[0]
+    [0.01, 100], // w[1]
+    [0.01, 100], // w[2]
+    [0.01, 100], // w[3]
+    [1, 10],     // w[4]
+    [0.01, 4],   // w[5]
+    [0.01, 4],   // w[6]
+    [0.001, 0.75], // w[7] mean reversion
+    [0.01, 4.5], // w[8]
+    [0.01, 0.8], // w[9]
+    [0.01, 3.5], // w[10]
+    [0.01, 5],   // w[11]
+    [0.01, 0.25], // w[12]
+    [0.01, 0.9], // w[13]
+    [0.01, 4],   // w[14]
+    [0.01, 1],   // w[15] hard penalty
+    [1, 6],      // w[16] easy bonus
+    [0.01, 2],   // w[17]
+    [0.01, 2],   // w[18]
+];
+
 function mutateWeights(w: number[], rate: number): number[] {
-    return w.map(wi => {
-        const noise = (Math.random() - 0.5) * 2 * rate * Math.abs(wi || 1);
-        return Math.max(Math.min(wi + noise, 100), 0.01);
+    return w.map((wi, idx) => {
+        const [min, max] = WEIGHT_BOUNDS[idx] ?? [0.01, 100];
+        const noise = (Math.random() - 0.5) * 2 * rate * Math.abs(wi || min);
+        return Math.max(Math.min(wi + noise, max), min);
     });
 }
 
@@ -214,10 +243,10 @@ export function optimize(
         onProgress?: (result: OptimizerResult) => void;
     } = {},
 ): OptimizerResult {
-    const popSize = options.populationSize || 30;
-    const generations = options.generations || 50;
-    const baseMutationRate = options.mutationRate || 1.0;
-    const gamma = options.gamma || 0.01;
+    const popSize = options.populationSize ?? 30;
+    const generations = options.generations ?? 50;
+    const baseMutationRate = options.mutationRate ?? 1.0;
+    const gamma = options.gamma ?? 0.01;
     const onProgress = options.onProgress;
 
     const w = [...initialWeights];

@@ -8,6 +8,7 @@ type FSRSFlashcardsPlugin = import('../plugin/main').FSRSFlashcardsPlugin;
 
 export class FSRSSettingsTab extends PluginSettingTab {
     plugin: FSRSFlashcardsPlugin;
+    private activeTab = 'general';
     constructor(app: App, plugin: FSRSFlashcardsPlugin) {
         super(app, plugin);
         this.plugin = plugin;
@@ -32,6 +33,7 @@ export class FSRSSettingsTab extends PluginSettingTab {
         ];
 
         const showTab = (tabId: string) => {
+            this.activeTab = tabId;
             tabContent.empty();
             tabNav.querySelectorAll('.lemma-tab-button').forEach(b => b.removeClass('active'));
             tabNav.querySelector(`[data-tab="${tabId}"]`)?.addClass('active');
@@ -49,7 +51,7 @@ export class FSRSSettingsTab extends PluginSettingTab {
             btn.addEventListener('click', () => showTab(tab.id));
         });
 
-        showTab('general');
+        showTab(this.activeTab);
     }
 
     private renderGeneralTab(containerEl: HTMLElement) {
@@ -143,6 +145,7 @@ export class FSRSSettingsTab extends PluginSettingTab {
                 .onChange(async (value) => {
                     this.plugin.settings.usePouchDB = value;
                     await this.plugin.saveSettings();
+                    this.display();
                     new Notice('Please reload Obsidian for this change to take effect');
                 }));
 
@@ -187,6 +190,7 @@ export class FSRSSettingsTab extends PluginSettingTab {
                         await pouchDB.stopSync();
                         new Notice('Sync disabled');
                     }
+                    this.display();
                 }));
 
         new Setting(containerEl)
@@ -398,7 +402,7 @@ export class FSRSSettingsTab extends PluginSettingTab {
         const cardFormats: [string, string][] = [
             ['Basic block', '---card--- ^id \n Question \n --- \n Answer \n ---end---'],
             ['Single-line', 'Question::Answer ^id'],
-            ['Reversed', 'Question:::Answer ^id (bidirectional)'],
+            ['Reversed', 'Question:::Answer ^id (back -> front)'],
             ['Cloze deletion', 'Sentence with ==c1::hidden text=='],
             ['Image occlusion', '![[mask.png]]::![[reveal.png]] (in-place)'],
             ['Type-in answer', '?type Question::Answer'],
@@ -446,6 +450,12 @@ export class FSRSSettingsTab extends PluginSettingTab {
                 deckMapping[card.id] = {
                     deckId: card.deckId,
                     filePath: card.filePath,
+                };
+            }
+            for (const note of this.plugin.dataManager.getAllReviewNotes()) {
+                deckMapping[`note::${note.filePath}`] = {
+                    deckId: '',
+                    filePath: note.filePath,
                 };
             }
 

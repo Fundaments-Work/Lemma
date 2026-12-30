@@ -24,7 +24,7 @@ function htmlToText(value: string): string {
 }
 
 function clozeToLemma(value: string): string {
-    return value.replace(/\{\{c(\d+)::(.*?)(?:::[^}]*)?\}\}/gs, '==c$1::$2==');
+    return value.replace(/\{\{c(\d+)::((?:[^{}]|\{[^{}]*\})*?)(?:::(?:[^{}]|\{[^{}]*\})*)?\}\}/gs, '==c$1::$2==');
 }
 
 // RFC 4180 style parser: quoted fields may contain delimiters, doubled quotes and newlines.
@@ -71,13 +71,31 @@ function detectDelimiter(text: string): string {
 
 function cardMarkdown(card: ImportedCard, id: string): string {
     const cloze = /==c\d+::/.test(card.front) && !card.back;
-    if (cloze) return `${card.front} ^${id}`;
+    if (cloze) {
+        const singleParagraph = card.front.replace(/\n{2,}/g, '\n');
+        return `${singleParagraph} ^${id}`;
+    }
     const multiline = /\n/.test(card.front) || /\n/.test(card.back);
-    const unsafe = card.front.includes('::') || card.back.includes('::') || /^---/m.test(card.front + card.back);
+    const unsafe = card.front.includes('::')
+        || card.back.includes('::')
+        || card.front.startsWith(':')
+        || /==c\d+::/.test(card.front + card.back)
+        || /^---/m.test(card.front + '\n' + card.back);
     if (!multiline && !unsafe) return `${card.front}::${card.back} ^${id}`;
-    // The single-line parser also scans lines inside a block card, so "::" is split with a zero-width space.
-    const safe = (v: string) => v.replace(/::/g, ':\u200B:');
+    // The single-line parser also scans lines inside a block card, so "::" and "---" delimiters are neutralized.
+    const safe = (v: string) => v
+        .replace(/::/g, ':\u200B:')
+        .replace(/^---(\s*(?:end|card-end|card)\s*---)?$/gim, (m) => `-\u200B${m.slice(1)}`);
     return `---card--- ^${id}\n${safe(card.front)}\n---\n${safe(card.back)}\n---end---`;
+}
+
+function stripHeaderDirectives(text: string): string {
+    const lines = text.split(/\r?\n/);
+    let start = 0;
+    while (start < lines.length && (lines[start].startsWith('#') || lines[start].trim() === '')) {
+        start++;
+    }
+    return lines.slice(start).join('\n');
 }
 
 // Accepts an Anki "Notes in Plain Text" export or a CSV/TSV file. The first column is the front and the
@@ -85,7 +103,8 @@ function cardMarkdown(card: ImportedCard, id: string): string {
 export function convertToLemma(text: string, deckTag: string, makeId: () => string = generateBlockId): CardImportResult {
     const clean = text.replace(/^\uFEFF/, '');
     const html = /^#html:true$/im.test(clean);
-    const rows = parseDelimited(clean.split(/\r?\n/).filter((l) => !l.startsWith('#')).join('\n'), detectDelimiter(clean));
+    const delimiter = detectDelimiter(clean);
+    const rows = parseDelimited(stripHeaderDirectives(clean), delimiter);
 
     const used = new Set<string>();
     const lines: string[] = [];
@@ -100,7 +119,8 @@ export function convertToLemma(text: string, deckTag: string, makeId: () => stri
         let id = makeId();
         while (used.has(id)) id = makeId();
         used.add(id);
-        const md = cardMarkdown({ front, back: isCloze ? '' : back }, id);
+        const combinedFront = isCloze && back ? `${front}\n${back}` : front;
+        const md = cardMarkdown({ front: combinedFront, back: isCloze ? '' : back }, id);
         (md.startsWith('---card---') ? blocks : lines).push(md);
     }
 

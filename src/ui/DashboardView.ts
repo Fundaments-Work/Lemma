@@ -123,13 +123,19 @@ export class DashboardView extends ItemView {
 
         const refreshBtn = iconRow.createEl('button', { cls: 'clickable-icon', attr: { 'aria-label': 'Refresh' } });
         setIcon(refreshBtn, 'refresh-cw');
+        let refreshing = false;
         refreshBtn.addEventListener('click', () => {
+            if (refreshing) return;
+            refreshing = true;
+            refreshBtn.disabled = true;
             void (async () => {
                 refreshBtn.addClass('is-spinning');
                 try {
                     await this.plugin.dataManager.buildIndex();
                     this.render();
                 } finally {
+                    refreshing = false;
+                    refreshBtn.disabled = false;
                     refreshBtn.removeClass('is-spinning');
                 }
             })();
@@ -146,17 +152,20 @@ export class DashboardView extends ItemView {
                         return;
                     }
                     syncBtn.addClass('is-busy');
+                    syncBtn.disabled = true;
+                    let timer: number | undefined;
                     try {
                         const syncTimeout = new Promise<never>((_, reject) => {
-                            window.setTimeout(() => reject(new Error('Sync request timed out')), 15000);
+                            timer = window.setTimeout(() => reject(new Error('Sync request timed out')), 15000);
                         });
                         await Promise.race([pouchDB.manualSync(), syncTimeout]);
                         new Notice('Sync completed!', 3000);
                     } catch (error: unknown) {
                         new Notice(`Sync failed: ${getErrorMessage(error)}`, 5000);
                     } finally {
+                        if (timer !== undefined) window.clearTimeout(timer);
                         syncBtn.removeClass('is-busy');
-                        syncBtn.removeAttribute('disabled');
+                        syncBtn.disabled = false;
                     }
                 })();
             });

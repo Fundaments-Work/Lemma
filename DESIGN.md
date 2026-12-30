@@ -26,15 +26,20 @@ FSRSFlashcardsPlugin (extends Plugin)    [src/plugin/main.ts]
 ├── OptimizerModal (Modal)               [src/ui/OptimizerModal.ts]
 ├── ImportBackupModal (Modal)            [src/ui/ImportBackupModal.ts]
 ├── ImportCardsModal (Modal)             [src/ui/ImportCardsModal.ts]
+├── CreateCardModal (Modal)              [src/ui/CreateCardModal.ts]
+├── CreateDeckModal (Modal)              [src/ui/CreateDeckModal.ts]
 └── FSRSSettingsTab (PluginSettingTab)   [src/ui/FSRSSettingsTab.ts]
 ```
 
 Standalone modules:
 - `src/data/types.ts` — All interfaces (Card, Deck, ReviewLog, etc.)
 - `src/data/constants.ts` — Constants, utilities, hash functions, database name resolution
+- `src/data/deckFolders.ts` — Nested vault folder tree aggregation
 - `src/data/backup.ts` — Backup file format (build, parse, validate)
 - `src/data/importCards.ts` — Anki text and CSV to Lemma Markdown converter
+- `src/data/FsrsOptimizer.ts` — Evolutionary strategy FSRS weight optimizer
 - `src/database/DataMigration.ts` — Legacy JSON → PouchDB migration
+- `src/ui/noteStudyAction.ts` — Note toolbar study action button
 
 ### Data flow
 
@@ -48,8 +53,8 @@ review (user rates card)
   → DataManager.updateCard(card, rating)
     → fsrs.repeat() → new scheduling
     → fsrsDataStore[card.id] = newFsrsData
-    → if usePouchDB: saveCardState() + addReviewLog()  (async)
-    → else: plugin.saveData()                           (sync)
+    → if usePouchDB: serialized saveCardState() + addReviewLog() (async) + vault data.json mirror
+    → else: plugin.saveData() (async serialized queue)
 ```
 
 ---
@@ -71,6 +76,11 @@ review (user rates card)
 | `syncUsername` | `""` | CouchDB auth username |
 | `syncPassword` | `""` | CouchDB auth password |
 | `usePouchDB` | `true` | Use IndexedDB vs legacy JSON |
+| `databaseName` | Vault-scoped / `lemma_local` | IndexedDB database name |
+| `expandedDashboardFolders` | `[]` | Persisted expanded folder paths |
+| `burySiblings` | `true` | Defer sibling cards until next day |
+| `leechThreshold` | `8` | Lapses before displaying leech warning (`0` disables) |
+| `gamification` | Streaks/XP defaults | Streak, XP, and daily review counters |
 
 ### Card data model
 
@@ -79,12 +89,12 @@ interface Card {
   id: string;           // "deckId::blockId" or cyrb53hex(...)
   deckId: string;       // cyrb53hex(filePath)
   filePath: string;     // vault path
-  type: 'basic' | 'cloze' | 'reversed';
+  type: 'basic' | 'cloze' | 'reversed' | 'typein';
   originalText: string; // raw markdown source
   front: string;        // rendered question
   back: string;         // rendered answer
   context?: string;     // heading breadcrumb (e.g. "Chapter 3 > Cell Structure")
-  fsrsData?: FSRSCard;  // scheduling state (ts-fsrs)
+  fsrsData?: FSRSData;  // scheduling state (ts-fsrs)
 }
 ```
 
@@ -97,6 +107,7 @@ interface Deck {
   filePath: string;
   cardIds: Set<string>;
   stats: { new: number; due: number; learning: number; };
+  settings?: DeckSettings; // optional frontmatter overrides
 }
 ```
 
@@ -106,7 +117,8 @@ interface Deck {
 interface ReviewLog {
   cardId: string;
   timestamp: number;     // epoch ms
-  rating: Rating;        // Again=0, Hard=1, Good=2, Easy=3
+  rating: Rating;        // Again=1, Hard=2, Good=3, Easy=4 (ts-fsrs)
+  xp?: number;           // XP earned for this rating
 }
 
 interface NoteReviewData {
@@ -127,10 +139,11 @@ What is the capital of France?
 
 ---
 Paris
+---end---
 ```
 
 - Block ID is optional (`^[a-zA-Z0-9-]+`)
-- Everything before `\n---\n` is the front, everything after is the back
+- Everything before `\n---\n` is the front, everything after (up to optional `---end---` / `---card-end---`) is the back
 
 ### Single-line cards (Q::A and Q:::A)
 
@@ -145,16 +158,16 @@ Capital of France::Paris ^fsrs-abc123
 
 ### Cloze deletion
 
-Regex: `==c(\d+)::(.*?)==` within any paragraph
+Regex: `==c(\d+)::(.*?)==` (supports optional `==c#::answer::hint==` syntax) within any non-ignored paragraph
 
 ```
 The capital of France is ==c1::Paris==.
 ```
 
 - Each cloze number generates one independently scheduled card
-- Front: replaces marked text with `[...]`
-- Back: strips the `==c\d+...::` wrapper
-- Skip empty paragraphs and lines matching cloze pattern
+- Front: replaces marked text with `[...]` (or `[hint]`)
+- Back: strips the `==c\d+...::` wrapper (and `::hint` suffix)
+- Single-line parser skips lines containing cloze syntax (`==c\d+::`), and cloze parser skips paragraphs without clozes and fenced code/math/frontmatter blocks
 
 ### Card ID generation
 
@@ -163,7 +176,8 @@ The capital of France is ==c1::Paris==.
 | Basic + block ID | `deckId::blockId` |
 | Basic, no block ID | `cyrb53hex(filePath + '::' + front)` |
 | Single-line + block ID | `deckId::blockId` |
-| Single-line, no block ID | `cyrb53hex(filePath + '::' + line)` |
+| Single-line (`Q::A`), no block ID | `cyrb53hex(filePath + '::' + trimmed)` |
+| Reversed/Type-in (`Q:::A`), no block ID | `cyrb53hex(filePath + '::' + trimmed + '::' + rType)` |
 | Cloze + block ID | `deckId::blockId-clozeNum` |
 | Cloze, no block ID | `cyrb53hex(filePath + '::' + paragraph + '::' + clozeNum)` |
 
@@ -196,7 +210,7 @@ Pure-TypeScript evolutionary strategy optimizer in `src/data/FsrsOptimizer.ts`:
 
 1. **buildSequences()** — groups review logs by card, sorts by time, computes deltas
 2. **computeLossForWeights()** — simulates review sequences with candidate weights, computes binary cross-entropy loss against actual recall, with L2 regularization
-3. **optimize()** — population-based evolutionary strategy (20 candidates, 30 generations), decaying mutation rate
+3. **optimize()** — population-based evolutionary strategy (30 candidates, 50 generations by default; OptimizerModal uses 20 candidates, 30 generations), decaying mutation rate
 
 Key FSRS-5 formulas implemented:
 - `forgettingCurve()` — retrievability from elapsed time and stability
@@ -219,12 +233,12 @@ Uses `pouchdb-browser` (IndexedDB) with doc types:
 - `settings` — plugin settings
 - `sync_meta` — last sync timestamp
 
-Write path: `updateCard()` → async `saveCardState()` + `addReviewLog()`
+Write path: `updateCard()` → serialized async `saveCardState()` + `addReviewLog()`, plus serialized `data.json` vault copy via `saveInBackground()`
 
 ### Legacy JSON mode
 
 Uses Obsidian's `Plugin.saveData()` → `data.json`.
-Write path: `updateCard()` → `plugin.saveData()` (sync, aggregates all data)
+Write path: `updateCard()` → `plugin.saveData()` (serialized async queue)
 
 ### Migration
 
@@ -240,10 +254,10 @@ IndexedDB (local)  ←PouchDB live sync→  CouchDB (remote)
 
 - **Live sync**: `{ live: true, retry: true }` — continuous bidirectional
 - **Manual sync**: one-shot sync (dashboard button, settings test)
-- **Retry logic**: max 5 retries, exponential backoff
+- **Retry logic**: max 5 retries (`retry: true` backoff managed by PouchDB, reset on change/setup)
 - **Fatal errors**: HTTP 401/403/404 cancel sync entirely
-- **Auth**: credentials embedded in URL, sanitized with `sanitizeCredentialForUrl()`
-- **Logging**: password masked via `sanitizeUrl()`
+- **Auth**: credentials embedded in URL via `buildAuthenticatedUrl()`
+- **Logging**: password masked via `sanitizeUrlForDisplay()`
 
 ---
 
@@ -263,9 +277,9 @@ IndexedDB (local)  ←PouchDB live sync→  CouchDB (remote)
 - Keyboard: Space/Enter = show answer, 1-4 = rate, Esc = close
 - Swipe gestures: left=Again, down=Hard, right=Good, up=Easy
 - Card context breadcrumb (heading hierarchy)
-- Type-in cards (`?type`): typing input with live character and keyword diff against the answer, revealed before the rating buttons appear
+- Type-in cards (`?type`): typing input with exact/keyword match feedback against the answer, revealed alongside the rating buttons
 - In-place image occlusion: image-only cards swap masked/revealed image in the same viewport box via the `fsrs-card-inplace` class, with tap (pointer travel under 10px) or Space/Enter/P/F to peek, driven by `activeInPlaceView`
-- Completion screen with session stats
+- Completion screen with completed card count
 
 ### BrowseModal (`Modal`)
 - Previous/next card navigation (buttons + arrow keys)
@@ -275,7 +289,7 @@ IndexedDB (local)  ←PouchDB live sync→  CouchDB (remote)
 ### StatsModal (`Modal`)
 - 4 stat header cards (reviews today, due this week, mature, total learned)
 - Chart.js: 30-day activity (line) + 7-day forecast (bar)
-- Retention curve: predicted vs actual recall over 30 days
+- Retention curve: predicted vs actual recall (last 60 active review days)
 - Maturity breakdown: doughnut chart (new/learning/young/mature)
 - Monthly heatmap: GitHub-style 12-month activity grid
 - Interval distribution: histogram of review intervals
@@ -293,13 +307,13 @@ IndexedDB (local)  ←PouchDB live sync→  CouchDB (remote)
 ### ReviewNoteModal (`Modal`)
 - Queue of notes tagged with `#review`
 - Open note button, then rate recall (Again/Hard/Good/Easy)
-- Skip button and keyboard shortcuts
+- Skip button and rating shortcuts (`1`–`4`, `Esc`)
 
 ### ResetProgressModal (`Modal`)
 - Red warning card with consequences
 - Current data statistics
 - Type "delete" confirmation
-- Destroys PouchDB, rebuilds from scratch
+- Clears review progress (`clearReviewProgress()`, retaining deletion revisions for sync) and resets vault `data.json` state
 
 ### OptimizerModal (`Modal`)
 - Shows dataset stats (reviews, cards, avg reviews/card)
@@ -314,13 +328,13 @@ IndexedDB (local)  ←PouchDB live sync→  CouchDB (remote)
 - Sync: enable/disable, CouchDB URL/credentials, test/status
 - Advanced: FSRS parameters (retention, interval, weights), weight optimizer
 - About: version, inline quick reference guide, sponsorship link, repository link, and a license row linking to `LICENSE` (holder read from `manifest.author`)
-- Also implements `getSettingDefinitions()` for declarative settings search on Obsidian 1.13+
+- Also includes a `getSettingDefinitions()` stub reserved for future declarative settings API migration
 
 ---
 
 ## Commands & events
 
-### Commands (15)
+### Commands (18)
 | ID | Action |
 |---|---|
 | `create-card-modal` | Open guided card creation modal with type selector and live preview |
@@ -337,15 +351,21 @@ IndexedDB (local)  ←PouchDB live sync→  CouchDB (remote)
 | `sync-now` | Trigger sync (PouchDB only, registered conditionally) |
 | `check-sync-status` | Show sync status notice (registered conditionally) |
 | `review-notes` | Open note review queue |
-| `reset-all-card-progress` | Open reset modal |
+| `import-cards` | Open Anki/CSV card importer modal |
+| `export-review-data` | Export review backup JSON into the vault |
+| `import-review-data` | Open backup merge-import modal |
+| `reset-all-card-progress` | Open reset progress modal (`Reset all card progress (nuclear option)`) |
 
-### Registered events (5)
+### Registered events (8)
 | Event | Handler |
 |---|---|
+| `workspace.on('file-open')` | Updates note toolbar study action buttons |
+| `workspace.on('layout-change')` | Updates note toolbar study action buttons |
 | `workspace.on('editor-menu')` | Adds the "Create cloze from selection" entry to the editor context menu |
-| `vault.on('create')` | `updateFile()` + debounced refresh |
+| `vault.on('create')` | Queues the file in `pendingModifiedFiles` (registered after `onLayoutReady`) |
 | `vault.on('modify')` | Queues the file in `pendingModifiedFiles` + debounced refresh |
-| `vault.on('delete')` | `removeDeck()` + `updateFile()` + debounced refresh |
+| `metadataCache.on('changed')` | Queues the file in `pendingModifiedFiles` + debounced refresh |
+| `vault.on('delete')` | `removePath()` + debounced refresh |
 | `vault.on('rename')` | `renameDeck()` + debounced refresh |
 
 Two debounce windows protect typing latency: `modify` events are batched into
@@ -361,7 +381,7 @@ recalculation is separately debounced at 500ms.
 ```
 esbuild.config.mjs
   entry: main.ts
-  output: main.js (CJS, ES2018 target)
+  output: main.js (CJS, ES2021 target)
   externals: obsidian, electron, codemirror, path, child_process
 ```
 

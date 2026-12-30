@@ -4,6 +4,7 @@ import { State } from 'ts-fsrs';
 
 const notices = vi.hoisted(() => [] as string[]);
 const keyHandlers = vi.hoisted(() => [] as Array<(evt: unknown) => void>);
+const registeredKeys = vi.hoisted(() => new Map<string, (evt: unknown) => void>());
 
 vi.mock('obsidian', () => ({
     Notice: class {
@@ -17,7 +18,7 @@ vi.mock('obsidian', () => ({
         containerEl = document.createElement('div');
         modalEl = document.createElement('div');
         titleEl = document.createElement('div');
-        scope = { register: (_m: unknown, _k: unknown, fn: (evt: unknown) => void) => { keyHandlers.push(fn); } };
+        scope = { register: (_m: unknown, k: string, fn: (evt: unknown) => void) => { keyHandlers.push(fn); registeredKeys.set(k, fn); } };
         constructor(public app: unknown) {
             // Mirrors Obsidian 1.14: the header holds only the title, there is no .modal-header-controls.
             this.titleEl.className = 'modal-title';
@@ -257,5 +258,59 @@ describe('ReviewModal learning flow with the real scheduler', () => {
         await new Promise((r) => setTimeout(r, 0));
 
         expect(queue).toHaveLength(2);
+    });
+
+    it('handles empty queues, completion screen interactions, and registers P/F peek keys without crashing', async () => {
+        const updateCard = vi.fn();
+        const openLinkText = vi.fn();
+        const plugin = {
+            settings: { fontSize: 16 },
+            refreshDashboardView: vi.fn(),
+            dataManager: {
+                getNextReviewIntervals: () => ({ 1: '1d', 2: '2d', 3: '3d', 4: '4d' }),
+                updateCard,
+                canUndo: () => false,
+                isLeech: () => false,
+            },
+        };
+        const app = { workspace: { openLinkText } };
+
+        const emptyModal = new ReviewModal(app as never, plugin as never, [], 'Empty');
+        expect(() => emptyModal.onOpen()).not.toThrow();
+        expect(emptyModal.titleEl.textContent).toBe('Session complete!');
+
+        registeredKeys.clear();
+        const imageCard: Card = {
+            id: 'img1',
+            deckId: 'd',
+            filePath: 'deck.md',
+            type: 'basic',
+            originalText: '',
+            front: '![[front.png]]',
+            back: '![[back.png]]',
+        };
+        const modal = new ReviewModal(app as never, plugin as never, [imageCard], 'Deck');
+        modal.onOpen();
+        await new Promise((r) => setTimeout(r, 0));
+
+        expect(registeredKeys.has('p')).toBe(true);
+        expect(registeredKeys.has('P')).toBe(true);
+        expect(registeredKeys.has('f')).toBe(true);
+        expect(registeredKeys.has('F')).toBe(true);
+
+        (modal.contentEl.querySelector('.fsrs-show-answer-btn') as HTMLElement).click();
+        const toggleHandler = registeredKeys.get('p')!;
+        toggleHandler({ key: 'p', target: document.body, shiftKey: false, altKey: false, preventDefault: vi.fn() });
+        expect(modal.contentEl.querySelector('.fsrs-inplace-indicator')?.textContent).toContain('Question');
+
+        (modal.contentEl.querySelector('.fsrs-rating-good') as HTMLElement).click();
+        await new Promise((r) => setTimeout(r, 0));
+
+        expect(modal.titleEl.textContent).toBe('Session complete!');
+        expect(() => (modal.modalEl.querySelector('.modal-title') as HTMLElement).click()).not.toThrow();
+        expect(() => (modal.modalEl.querySelector('[aria-label="Edit this card"]') as HTMLElement).click()).not.toThrow();
+        expect(() => registeredKeys.get('1')!({ key: '1', target: document.body, shiftKey: false, altKey: false, preventDefault: vi.fn() })).not.toThrow();
+        expect(updateCard).toHaveBeenCalledTimes(1);
+        expect(openLinkText).not.toHaveBeenCalled();
     });
 });

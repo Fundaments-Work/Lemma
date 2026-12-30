@@ -8,6 +8,8 @@ export class ImportCardsModal extends Modal {
     private plugin: FSRSFlashcardsPlugin;
     private deckName = 'Imported cards';
     private text = '';
+    private isClosed = false;
+    private selectionToken = 0;
 
     constructor(app: App, plugin: FSRSFlashcardsPlugin) {
         super(app);
@@ -15,6 +17,8 @@ export class ImportCardsModal extends Modal {
     }
 
     onOpen() {
+        this.isClosed = false;
+        this.selectionToken = 0;
         this.titleEl.setText('Import cards');
         this.contentEl.createEl('p', {
             text: 'Choose a plain text export from another flashcard app, or a comma or tab separated file. The first column becomes the front and the second the back. Cards start as new; scheduling data is not imported.',
@@ -36,15 +40,24 @@ export class ImportCardsModal extends Modal {
 
         let preview: CardImportResult | null = null;
         input.addEventListener('change', () => {
+            const token = ++this.selectionToken;
             void (async () => {
                 preview = null;
                 importBtn.setDisabled(true);
                 const file = input.files?.[0];
                 if (!file) return;
-                this.text = await file.text();
-                preview = convertToLemma(this.text, this.plugin.settings.deckTag);
-                summary.setText(`Found ${preview.cards} cards.` + (preview.skipped ? ` ${preview.skipped} incomplete rows will be skipped.` : ''));
-                importBtn.setDisabled(preview.cards === 0);
+                try {
+                    const text = await file.text();
+                    if (this.isClosed || token !== this.selectionToken) return;
+                    this.text = text;
+                    preview = convertToLemma(this.text, this.plugin.settings.deckTag);
+                    summary.setText(`Found ${preview.cards} cards.` + (preview.skipped ? ` ${preview.skipped} incomplete rows will be skipped.` : ''));
+                    importBtn.setDisabled(preview.cards === 0);
+                } catch (error: unknown) {
+                    if (!this.isClosed && token === this.selectionToken) {
+                        summary.setText(getErrorMessage(error));
+                    }
+                }
             })();
         });
 
@@ -68,6 +81,8 @@ export class ImportCardsModal extends Modal {
     }
 
     onClose() {
+        this.isClosed = true;
+        this.selectionToken++;
         this.contentEl.empty();
     }
 }

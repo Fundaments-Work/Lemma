@@ -4,7 +4,7 @@
 
 ```bash
 npm ci
-npm test              # vitest test suite (101 tests)
+npm test              # vitest test suite
 npm run build         # typecheck + bundle
 npm run lint          # eslint with eslint-plugin-obsidianmd
 npm run lint:fix      # auto-fix lint
@@ -89,6 +89,8 @@ src/
 │   └── main.ts           # Plugin lifecycle, commands, ribbon, debounced vault events
 ├── data/
 │   ├── DataManager.ts    # State orchestration, mtime caching, tag parsing, FSRS scheduling
+│   ├── deckFolders.ts    # Nested folder tree aggregation
+│   ├── FsrsOptimizer.ts  # Evolutionary strategy FSRS weight optimizer
 │   ├── backup.ts         # Backup file format: build, parse and validate (also reads old data.json)
 │   ├── importCards.ts    # Anki text / CSV -> Lemma Markdown converter
 │   ├── constants.ts      # Constants, defaults, database name resolution, Lucide-standard SVG icon, hash utilities
@@ -107,8 +109,10 @@ src/
     ├── CreateDeckModal.ts# Guided deck creation modal
     ├── ImportBackupModal.ts # Pick and merge a review data backup
     ├── ImportCardsModal.ts  # Pick a file and create a deck note from it
+    ├── OptimizerModal.ts # FSRS weight optimizer UI
     ├── HelpModal.ts      # In-app markdown documentation viewer
     ├── ResetProgressModal.ts # Progress reset modal
+    ├── noteStudyAction.ts# Note toolbar study button
     └── FSRSSettingsTab.ts# 4-tab settings interface
 ```
 

@@ -1,5 +1,5 @@
 import { App, Modal, Setting, Notice, TFile } from 'obsidian';
-import { generateBlockId } from '../data/constants';
+import { generateBlockId, getErrorMessage } from '../data/constants';
 
 type FSRSFlashcardsPlugin = import('../plugin/main').FSRSFlashcardsPlugin;
 
@@ -65,7 +65,7 @@ export class CreateCardModal extends Modal {
             .addDropdown(dd => {
                 dd.addOption('basic', 'Basic (multi-line question & answer)');
                 dd.addOption('single', 'Single-line (q::a)');
-                dd.addOption('reversed', 'Reversed (q:::a two-way recall)');
+                dd.addOption('reversed', 'Reversed (q:::a back -> front)');
                 dd.addOption('cloze', 'Cloze deletion (fill-in-the-blank)');
                 dd.addOption('occlusion', 'Image occlusion (in-place diagram swap)');
                 dd.addOption('typein', 'Type-in answer (active recall typing)');
@@ -222,22 +222,26 @@ export class CreateCardModal extends Modal {
             return;
         }
 
-        const cardMarkdown = this.generateCardMarkdown();
+        try {
+            const cardMarkdown = this.generateCardMarkdown();
 
-        await this.plugin.dataManager.ensureDeckTag(this.targetFile);
+            await this.plugin.dataManager.ensureDeckTag(this.targetFile);
 
-        const activeFile = this.app.workspace.getActiveFile();
-        const activeEditor = this.app.workspace.activeEditor?.editor;
+            const activeFile = this.app.workspace.getActiveFile();
+            const activeEditor = this.app.workspace.activeEditor?.editor;
 
-        if (activeFile && activeFile.path === this.targetFile.path && activeEditor) {
-            const cursor = activeEditor.getCursor();
-            activeEditor.replaceRange(`\n${cardMarkdown}\n`, cursor);
-        } else {
-            await this.app.vault.process(this.targetFile, (existing) => `${existing.trimEnd()}\n\n${cardMarkdown}\n`);
+            if (activeFile && activeFile.path === this.targetFile.path && activeEditor) {
+                const cursor = activeEditor.getCursor();
+                activeEditor.replaceRange(`\n${cardMarkdown}\n`, cursor);
+            } else {
+                await this.app.vault.process(this.targetFile, (existing) => `${existing.trimEnd()}\n\n${cardMarkdown}\n`);
+            }
+
+            new Notice(`Card added to ${this.targetFile.basename}`);
+            this.close();
+            this.plugin.refreshDashboardView();
+        } catch (error: unknown) {
+            new Notice(`Could not add card: ${getErrorMessage(error)}`, 7000);
         }
-
-        new Notice(`Card added to ${this.targetFile.basename}`);
-        this.close();
-        this.plugin.refreshDashboardView();
     }
 }

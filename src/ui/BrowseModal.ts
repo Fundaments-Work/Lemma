@@ -16,6 +16,8 @@ export class BrowseModal extends Modal {
     private prevButton: ButtonComponent;
     private nextButton: ButtonComponent;
     private renderComponent: Component = new Component();
+    private isClosed = false;
+    private renderVersion = 0;
 
     constructor(app: App, plugin: FSRSFlashcardsPlugin, cards: Card[], deckName?: string) {
         super(app);
@@ -25,10 +27,17 @@ export class BrowseModal extends Modal {
     }
 
     onOpen() {
+        this.isClosed = false;
+        this.renderVersion = 0;
         this.renderComponent = new Component();
+        this.renderComponent.load?.();
         this.containerEl.addClass('fsrs-review-modal-immersive');
         this.contentEl.empty();
         this.titleEl.setText(`Browsing: ${this.deckName}`);
+        if (this.cards.length === 0) {
+            this.contentEl.createDiv({ cls: 'fsrs-completion-screen' }).createEl('p', { text: 'No cards to browse in this deck.' });
+            return;
+        }
         this.setupUI();
         void this.displayCurrentCard();
         for (const key of ['ArrowLeft', 'ArrowRight']) {
@@ -64,7 +73,14 @@ export class BrowseModal extends Modal {
     }
 
     private async displayCurrentCard() {
+        if (this.isClosed || this.cards.length === 0) return;
         const card = this.cards[this.currentCardIndex];
+        if (!card) return;
+        const token = ++this.renderVersion;
+        this.renderComponent.unload();
+        this.renderComponent = new Component();
+        this.renderComponent.load?.();
+
         this.titleEl.empty();
         this.titleEl.createSpan({ text: `Browsing (${this.currentCardIndex + 1}/${this.cards.length})` });
         if (this.plugin.dataManager.isLeech?.(card)) {
@@ -79,7 +95,9 @@ export class BrowseModal extends Modal {
         this.frontEl.empty();
         this.backEl.empty();
         await MarkdownRenderer.render(this.app, card.front, this.frontEl, card.filePath, this.renderComponent);
+        if (this.isClosed || token !== this.renderVersion) return;
         await MarkdownRenderer.render(this.app, card.back, this.backEl, card.filePath, this.renderComponent);
+        if (this.isClosed || token !== this.renderVersion) return;
 
         this.updateNavButtons();
     }
@@ -99,8 +117,8 @@ export class BrowseModal extends Modal {
     }
 
     private updateNavButtons() {
-        this.prevButton.setDisabled(this.currentCardIndex === 0);
-        this.nextButton.setDisabled(this.currentCardIndex === this.cards.length - 1);
+        this.prevButton.setDisabled(this.currentCardIndex <= 0);
+        this.nextButton.setDisabled(this.currentCardIndex >= this.cards.length - 1);
     }
 
     private handleKeyPress(evt: KeyboardEvent) {
@@ -119,6 +137,8 @@ export class BrowseModal extends Modal {
     }
 
     onClose() {
+        this.isClosed = true;
+        this.renderVersion++;
         this.renderComponent.unload();
         this.contentEl.empty();
     }

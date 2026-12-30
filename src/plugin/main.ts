@@ -15,17 +15,60 @@ class FSRSFlashcardsPlugin extends Plugin {
     settings: FSRSSettings;
     dataManager: DataManager;
     private databaseNameIsNew = false;
+    private cleanupDebouncers: Array<() => void> = [];
 
     async onload() {
         addIcon(LEMMA_ICON_ID, LEMMA_ICON_SVG);
         await this.loadSettings();
         this.dataManager = new DataManager(this);
 
+        const pendingModifiedFiles = new Set<TFile>();
+        const debouncedRefresh = debounce(() => {
+            this.dataManager.recalculateAllDeckStats();
+            this.refreshDashboardView();
+        }, 500, true);
+        const processPendingFiles = debounce(async () => {
+            if (pendingModifiedFiles.size === 0) return;
+            const filesToProcess = Array.from(pendingModifiedFiles);
+            pendingModifiedFiles.clear();
+
+            let anyDeckUpdated = false;
+            for (const file of filesToProcess) {
+                if (this.app.vault.getAbstractFileByPath(file.path) !== file) continue;
+                try {
+                    const changed = await this.dataManager.updateFile(file);
+                    if (changed) anyDeckUpdated = true;
+                    if (this.app.vault.getAbstractFileByPath(file.path) !== file) {
+                        await this.dataManager.removePath(file.path);
+                        anyDeckUpdated = true;
+                    }
+                } catch (e) {
+                    console.error('Failed to update file:', e);
+                }
+            }
+
+            if (anyDeckUpdated) {
+                this.dataManager.recalculateAllDeckStats();
+                this.refreshDashboardView();
+            }
+        }, 350, true);
+        this.cleanupDebouncers.push(
+            () => debouncedRefresh.cancel(),
+            () => processPendingFiles.cancel(),
+        );
+
         this.app.workspace.onLayoutReady(async () => {
             await this.dataManager.load();
             if (this.databaseNameIsNew) await this.saveSettings();
 
             await this.dataManager.initializeSync();
+
+            this.registerEvent(this.app.vault.on('create', (file) => {
+                if (file instanceof TFile && file.extension === 'md') {
+                    pendingModifiedFiles.add(file);
+                    processPendingFiles();
+                }
+            }));
 
             this.refreshDashboardView();
         });
@@ -47,7 +90,7 @@ class FSRSFlashcardsPlugin extends Plugin {
         const statusIcon = statusButton.createSpan({ cls: 'lemma-status-icon' });
         setIcon(statusIcon, STATUS_ICON_NAME);
         statusButton.createSpan({ text: 'Lemma', cls: 'lemma-status-label' });
-        statusButton.addEventListener('click', () => {
+        this.registerDomEvent(statusButton, 'click', () => {
             void this.activateView();
         });
         this.addCommand({
@@ -195,7 +238,17 @@ class FSRSFlashcardsPlugin extends Plugin {
                         return;
                     }
                     new Notice('Syncing...');
-                    await this.dataManager.initializeSync();
+                    const pouchDB = this.dataManager.getPouchDB();
+                    if (pouchDB && pouchDB.hasRemoteUrl()) {
+                        try {
+                            await pouchDB.manualSync();
+                            new Notice('Sync completed!', 3000);
+                        } catch (error: unknown) {
+                            new Notice(`Sync failed: ${getErrorMessage(error)}`, 5000);
+                        }
+                    } else {
+                        await this.dataManager.initializeSync();
+                    }
                 },
             });
 
@@ -281,6 +334,8 @@ class FSRSFlashcardsPlugin extends Plugin {
                     item.setTitle('Create cloze from selection')
                         .setIcon('highlighter')
                         .onClick(() => {
+                            const activeFile = this.app.workspace.getActiveFile();
+                            if (activeFile) void this.dataManager.ensureDeckTag(activeFile);
                             const line = editor.getLine(editor.getCursor().line);
                             const clozeMatch = line.match(/==c(\d+)::/);
                             const nextNum = clozeMatch ? parseInt(clozeMatch[1], 10) + 1 : 1;
@@ -290,44 +345,6 @@ class FSRSFlashcardsPlugin extends Plugin {
             }
         }));
 
-        const debouncedRefresh = debounce(() => {
-            this.dataManager.recalculateAllDeckStats();
-            this.refreshDashboardView();
-        }, 500, true);
-
-        const pendingModifiedFiles = new Set<TFile>();
-        const processPendingFiles = debounce(async () => {
-            if (pendingModifiedFiles.size === 0) return;
-            const filesToProcess = Array.from(pendingModifiedFiles);
-            pendingModifiedFiles.clear();
-
-            let anyDeckUpdated = false;
-            for (const file of filesToProcess) {
-                if (this.app.vault.getAbstractFileByPath(file.path) !== file) continue;
-                try {
-                    const changed = await this.dataManager.updateFile(file);
-                    if (changed) anyDeckUpdated = true;
-                    if (this.app.vault.getAbstractFileByPath(file.path) !== file) {
-                        await this.dataManager.removePath(file.path);
-                        anyDeckUpdated = true;
-                    }
-                } catch (e) {
-                    console.error('Failed to update file:', e);
-                }
-            }
-
-            if (anyDeckUpdated) {
-                this.dataManager.recalculateAllDeckStats();
-                this.refreshDashboardView();
-            }
-        }, 350, true);
-
-        this.registerEvent(this.app.vault.on('create', (file) => {
-            if (file instanceof TFile && file.extension === 'md') {
-                pendingModifiedFiles.add(file);
-                processPendingFiles();
-            }
-        }));
         this.registerEvent(this.app.vault.on('modify', (file) => {
             if (file instanceof TFile && file.extension === 'md') {
                 pendingModifiedFiles.add(file);
@@ -366,11 +383,13 @@ class FSRSFlashcardsPlugin extends Plugin {
     }
 
     onunload() {
+        for (const cancel of this.cleanupDebouncers) cancel();
+        this.cleanupDebouncers = [];
         void (async () => {
             try {
-                await this.dataManager.stopSync();
+                await this.dataManager.shutdown();
             } catch (error: unknown) {
-                console.error('Failed to stop sync during unload:', error);
+                console.error('Failed to shut down data manager during unload:', error);
             }
         })();
     }
@@ -396,7 +415,8 @@ class FSRSFlashcardsPlugin extends Plugin {
         let leaf = leaves.length > 0 ? leaves[0] : null;
 
         if (leaf) {
-            const isSidebar = leaf.getRoot() !== workspace.rootSplit;
+            const root = leaf.getRoot();
+            const isSidebar = root === workspace.leftSplit || root === workspace.rightSplit;
             if (isSidebar) {
                 leaf.detach();
                 leaf = null;

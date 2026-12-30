@@ -36,13 +36,15 @@ function parseCard(raw: unknown): FSRSData | null {
     if (!isRecord(raw)) return null;
     const due = toDate(raw.due);
     if (!due) return null;
-    const numeric = ['stability', 'difficulty', 'elapsed_days', 'scheduled_days', 'reps', 'lapses', 'state'] as const;
-    for (const key of numeric) {
-        if (!isFiniteNumber(raw[key])) return null;
+    const nonNegative = ['stability', 'difficulty', 'elapsed_days', 'scheduled_days', 'reps', 'lapses'] as const;
+    for (const key of nonNegative) {
+        const val = raw[key];
+        if (!isFiniteNumber(val) || val < 0) return null;
     }
+    if (!isFiniteNumber(raw.state) || !Number.isInteger(raw.state) || raw.state < 0 || raw.state > 3) return null;
     const lastReview = raw.last_review === undefined || raw.last_review === null ? undefined : toDate(raw.last_review);
     if (lastReview === null) return null;
-    const extras = isFiniteNumber(raw.learning_steps) ? { learning_steps: raw.learning_steps } : {};
+    const extras = isFiniteNumber(raw.learning_steps) && raw.learning_steps >= 0 ? { learning_steps: raw.learning_steps } : {};
     return {
         ...extras,
         due,
@@ -52,7 +54,7 @@ function parseCard(raw: unknown): FSRSData | null {
         scheduled_days: raw.scheduled_days as number,
         reps: raw.reps as number,
         lapses: raw.lapses as number,
-        state: raw.state as number,
+        state: raw.state,
         last_review: lastReview,
     };
 }
@@ -93,7 +95,7 @@ export function parseBackup(text: string): BackupContent {
     const reviewHistory: ReviewLog[] = [];
     for (const entry of raw.reviewHistory as unknown[]) {
         if (isRecord(entry) && typeof entry.cardId === 'string' && isFiniteNumber(entry.timestamp)
-            && isFiniteNumber(entry.rating) && entry.rating >= 1 && entry.rating <= 4) {
+            && isFiniteNumber(entry.rating) && Number.isInteger(entry.rating) && entry.rating >= 1 && entry.rating <= 4) {
             reviewHistory.push({
                 cardId: entry.cardId, timestamp: entry.timestamp, rating: entry.rating,
                 ...(isFiniteNumber(entry.xp) && entry.xp >= 0 ? { xp: entry.xp } : {}),
