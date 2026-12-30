@@ -57,13 +57,13 @@ All core features are implemented and functional:
 - [x] Data export/import (JSON backup/restore, v1.2.0)
 - [ ] i18n framework for community translations
 - [ ] Plugin API for external card creation
-- [ ] Enhanced sync (conflict resolution, status indicator)
+- [x] Enhanced sync (deterministic `_conflicts` resolution, credential-separated remote auth, startup/reset tombstone safety)
 
 ## Known gaps & pain points
 
 ### Performance
-- `updateCard()` writes to PouchDB one doc at a time — batch writes would reduce IndexedDB overhead
 - `recalculateAllDeckStats()` iterates all cards — can be spread across idle cycles on massive vaults (50k+ cards)
+- `getDetailedStats()` and `getFsrsForCard()` cache per-revision analytics and custom-retention `FSRS` instances; `OptimizerModal` yields across generations via `optimizeAsync()` to avoid blocking the UI thread
 
 ### Type errors
 - `@types/pouchdb` has incompatible type definitions, suppressed via `skipLibCheck`

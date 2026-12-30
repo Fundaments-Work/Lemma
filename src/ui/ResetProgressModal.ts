@@ -8,6 +8,7 @@ type FSRSFlashcardsPlugin = import('../plugin/main').FSRSFlashcardsPlugin;
 export class ResetProgressModal extends Modal {
     private plugin: FSRSFlashcardsPlugin;
     private confirmText: string = '';
+    private isResetting = false;
 
     constructor(app: App, plugin: FSRSFlashcardsPlugin) {
         super(app);
@@ -69,7 +70,13 @@ export class ResetProgressModal extends Modal {
                 }));
     }
 
+    onClose() {
+        this.contentEl.empty();
+    }
+
     private async resetAllProgress() {
+        if (this.isResetting) return;
+        this.isResetting = true;
         try {
             new Notice('Deleting all card progress...', 0);
 
@@ -82,6 +89,8 @@ export class ResetProgressModal extends Modal {
         } catch (error) {
             console.error('Failed to reset progress:', error);
             new Notice(`Failed to reset: ${getErrorMessage(error)}`, 5000);
+        } finally {
+            this.isResetting = false;
         }
     }
 }

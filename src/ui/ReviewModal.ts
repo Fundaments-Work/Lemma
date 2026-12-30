@@ -22,6 +22,9 @@ export class ReviewModal extends Modal {
     private renderVersion = 0;
     private isInPlaceImage = false;
     private activeInPlaceView: 'question' | 'answer' = 'question';
+    private completedReviews = 0;
+    private activePointerId: number | null = null;
+    private requeuedAtIndex = new Set<number>();
     private cardContainer: HTMLElement;
     private frontEl: HTMLElement;
     private backEl: HTMLElement;
@@ -230,20 +233,23 @@ export class ReviewModal extends Modal {
         this.addBoundHandler(this.cardContainer, 'pointermove', (e: Event) => this.onGestureMove(e as PointerEvent));
         this.addBoundHandler(this.cardContainer, 'pointerup', (e: Event) => this.onGestureEnd(e as PointerEvent));
         this.addBoundHandler(this.cardContainer, 'pointercancel', (e: Event) => this.onGestureEnd(e as PointerEvent));
-        this.addBoundHandler(this.cardContainer, 'pointerleave', (e: Event) => this.onGestureEnd(e as PointerEvent));
     }
 
     private onGestureStart(e: PointerEvent) {
-        if (this.state !== 'answer') return;
+        if (this.state !== 'answer' || !e.isPrimary) return;
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
         this.isGesturing = true;
+        this.activePointerId = e.pointerId;
         this.gestureStartX = e.clientX;
         this.gestureStartY = e.clientY;
         this.gestureCurrentX = e.clientX;
         this.gestureCurrentY = e.clientY;
+        this.cardContainer.setPointerCapture?.(e.pointerId);
     }
 
     private onGestureMove(e: PointerEvent) {
         if (!this.isGesturing || this.state !== 'answer') return;
+        if (this.activePointerId !== null && e.pointerId !== this.activePointerId) return;
         this.gestureCurrentX = e.clientX;
         this.gestureCurrentY = e.clientY;
 
@@ -267,7 +273,12 @@ export class ReviewModal extends Modal {
 
     private onGestureEnd(e: PointerEvent) {
         if (!this.isGesturing) return;
+        if (this.activePointerId !== null && e.pointerId !== this.activePointerId) return;
         this.isGesturing = false;
+        this.activePointerId = null;
+        if (this.cardContainer.hasPointerCapture?.(e.pointerId)) {
+            this.cardContainer.releasePointerCapture?.(e.pointerId);
+        }
 
         const dx = this.gestureCurrentX - this.gestureStartX;
         const dy = this.gestureCurrentY - this.gestureStartY;
@@ -355,6 +366,7 @@ export class ReviewModal extends Modal {
         } else {
             this.cardContainer.removeClass('fsrs-card-inplace');
         }
+        this.cardContainer.removeClass('fsrs-no-touch-action');
         this.inplaceIndicatorEl.hide();
 
         const deckPrefix = this.deckName ? this.deckName : 'Reviewing';
@@ -415,11 +427,13 @@ export class ReviewModal extends Modal {
             this.frontEl.hide();
             this.answerContainer.show();
             this.activeInPlaceView = 'answer';
+            this.cardContainer.addClass('fsrs-no-touch-action');
             this.inplaceIndicatorEl.setText('Answer (tap to peek question)');
             this.inplaceIndicatorEl.show();
         } else {
             this.frontEl.show();
             this.answerContainer.show();
+            this.cardContainer.removeClass('fsrs-no-touch-action');
             this.inplaceIndicatorEl.hide();
         }
     }
@@ -440,29 +454,36 @@ export class ReviewModal extends Modal {
         }
     }
 
-    private buriedStack: Array<{ cardId: string; siblings: Card[] }> = [];
+    private buriedStack: Array<{ index: number; siblings: Card[] }> = [];
 
     private handleRating(rating: Rating) {
         const card = this.getCurrentCard();
         if (!card || this.state !== 'answer') return;
+        const ratedIndex = this.currentCardIndex;
+        this.completedReviews++;
         this.plugin.dataManager.updateCard(card, rating);
         const data = card.fsrsData;
         if (data && (data.state === State.Learning || data.state === State.Relearning)
             && data.due.getTime() - Date.now() <= LEARN_AHEAD_MS) {
-            const at = Math.min(this.queue.length, this.currentCardIndex + 1 + REQUEUE_GAP);
+            const at = Math.min(this.queue.length, ratedIndex + 1 + REQUEUE_GAP);
             this.queue.splice(at, 0, card);
+            this.requeuedAtIndex.add(ratedIndex);
         }
 
         if (this.plugin.settings.burySiblings) {
             const siblings: Card[] = [];
-            for (let i = this.queue.length - 1; i > this.currentCardIndex; i--) {
+            const removeIndices: number[] = [];
+            for (let i = ratedIndex + 1; i < this.queue.length; i++) {
                 if (this.plugin.dataManager.areSiblings(card, this.queue[i])) {
                     siblings.push(this.queue[i]);
-                    this.queue.splice(i, 1);
+                    removeIndices.push(i);
                 }
             }
+            for (let j = removeIndices.length - 1; j >= 0; j--) {
+                this.queue.splice(removeIndices[j], 1);
+            }
             if (siblings.length > 0) {
-                this.buriedStack.push({ cardId: card.id, siblings });
+                this.buriedStack.push({ index: ratedIndex, siblings });
             }
         }
 
@@ -475,11 +496,14 @@ export class ReviewModal extends Modal {
         if (this.currentCardIndex === 0 || !this.plugin.dataManager.canUndo()) return;
         const card = this.plugin.dataManager.undoLastRating();
         if (!card) return;
+        this.completedReviews = Math.max(0, this.completedReviews - 1);
         this.currentCardIndex--;
-        const duplicate = this.queue.indexOf(card, this.currentCardIndex + 1);
-        if (duplicate > this.currentCardIndex) this.queue.splice(duplicate, 1);
+        if (this.requeuedAtIndex.delete(this.currentCardIndex)) {
+            const duplicate = this.queue.indexOf(card, this.currentCardIndex + 1);
+            if (duplicate > this.currentCardIndex) this.queue.splice(duplicate, 1);
+        }
 
-        if (this.buriedStack.length > 0 && this.buriedStack[this.buriedStack.length - 1].cardId === card.id) {
+        if (this.buriedStack.length > 0 && this.buriedStack[this.buriedStack.length - 1].index === this.currentCardIndex) {
             const entry = this.buriedStack.pop();
             if (entry) {
                 this.queue.push(...entry.siblings);
@@ -502,24 +526,22 @@ export class ReviewModal extends Modal {
     private showCompletionScreen() {
         this.state = 'complete';
         this.renderVersion++;
+        this.renderComponent.unload();
         this.undoButton?.hide();
         this.editButton?.hide();
         this.contentEl.empty();
         this.titleEl.setText('Session complete!');
         const container = this.contentEl.createDiv({ cls: 'fsrs-completion-screen' });
         container.createEl('h2', { text: 'Great work!' });
-        container.createEl('p', { text: `You have completed ${this.queue.length} cards.` });
+        container.createEl('p', { text: `You have completed ${this.completedReviews} cards.` });
         new ButtonComponent(container).setButtonText('Return to dashboard').setCta().onClick(() => this.close());
     }
 
     private handleKeyPress(evt: KeyboardEvent) {
-        if (evt.key === 'Escape') {
-            this.close();
-            return;
-        }
         if (this.state === 'complete') return;
 
-        const typing = evt.target instanceof HTMLInputElement || evt.target instanceof HTMLTextAreaElement;
+        const targetTag = (evt.target as { tagName?: string } | null)?.tagName?.toUpperCase();
+        const typing = targetTag === 'INPUT' || targetTag === 'TEXTAREA';
         if (typing) return;
         if (evt.key.toLowerCase() === 'z' && !evt.altKey) {
             evt.preventDefault();

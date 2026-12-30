@@ -74,9 +74,16 @@ function nextForgetStability(d: number, s: number, r: number, w: number[]): numb
     return Math.max(w[11] * d ** -w[12] * ((s + 1) ** w[13] - 1) * Math.exp((1 - r) * w[14]), 0.01);
 }
 
+const DEFAULTS = [
+    0.40255, 1.18385, 3.173, 15.69105, 7.1949, 0.5345, 1.4604, 0.0046,
+    1.54575, 0.1192, 1.01925, 1.9395, 0.11, 0.29605, 2.2698, 0.2315, 2.9898, 0.51655, 0.6621,
+] as const;
+
 function nextShortTermStability(s: number, g: number, w: number[]): number {
-    // g is 1-based Rating: 1=Again, 2=Hard, 3=Good, 4=Easy
-    const sinc = Math.exp(w[17] * (g - 3 + w[18]));
+    // g is 1-based Rating: 1=Again, 2=Hard, 3=Good, 4=Easy; fallback for 17-weight FSRS-4.5 profiles
+    const w17 = w.length > 17 ? w[17] : DEFAULTS[17];
+    const w18 = w.length > 18 ? w[18] : DEFAULTS[18];
+    const sinc = Math.exp(w17 * (g - 3 + w18));
     const clampedSinc = g >= 3 ? Math.max(sinc, 1) : sinc;
     return s * clampedSinc;
 }
@@ -189,15 +196,15 @@ export function computeLossForWeights(
 
     if (count === 0) return Infinity;
 
-    const defaults = [0.40255, 1.18385, 3.173, 15.69105, 7.1949, 0.5345, 1.4604, 0.0046,
-        1.54575, 0.1192, 1.01925, 1.9395, 0.11, 0.29605, 2.2698, 0.2315, 2.9898, 0.51655, 0.6621];
+    let penalty = 0;
+    const limit = Math.min(w.length, DEFAULTS.length);
+    for (let i = 0; i < limit; i++) {
+        const stddev = DEFAULTS[i] * 0.5 || 1;
+        const diff = w[i] - DEFAULTS[i];
+        penalty += (diff * diff) / (stddev * stddev);
+    }
 
-    const penalty = gamma * w.reduce((sum, wi, i) => {
-        const stddev = defaults[i] * 0.5 || 1;
-        return sum + ((wi - defaults[i]) ** 2) / (stddev ** 2);
-    }, 0);
-
-    return totalLoss / count + penalty / count;
+    return totalLoss / count + (gamma * penalty) / count;
 }
 
 const WEIGHT_BOUNDS: ReadonlyArray<readonly [number, number]> = [
@@ -222,12 +229,45 @@ const WEIGHT_BOUNDS: ReadonlyArray<readonly [number, number]> = [
     [0.01, 2],   // w[18]
 ];
 
-function mutateWeights(w: number[], rate: number): number[] {
-    return w.map((wi, idx) => {
+function mutateWeightsInto(src: readonly number[], dst: number[], rate: number): void {
+    for (let idx = 0; idx < src.length; idx++) {
+        const wi = src[idx];
         const [min, max] = WEIGHT_BOUNDS[idx] ?? [0.01, 100];
         const noise = (Math.random() - 0.5) * 2 * rate * Math.abs(wi || min);
-        return Math.max(Math.min(wi + noise, max), min);
-    });
+        dst[idx] = Math.max(Math.min(wi + noise, max), min);
+    }
+}
+
+function stepOptimizationGeneration(
+    bestWeights: number[],
+    bestLoss: number,
+    candidate: number[],
+    genBestWeights: number[],
+    sequences: CardSequence[],
+    requestRetention: number,
+    maxInterval: number,
+    gamma: number,
+    popSize: number,
+    mutationRate: number,
+): number {
+    let genBestLoss = bestLoss;
+    let improved = false;
+
+    for (let i = 1; i < popSize; i++) {
+        mutateWeightsInto(bestWeights, candidate, mutationRate);
+        const loss = computeLossForWeights(candidate, sequences, requestRetention, maxInterval, gamma);
+        if (loss < genBestLoss) {
+            genBestLoss = loss;
+            for (let k = 0; k < candidate.length; k++) genBestWeights[k] = candidate[k];
+            improved = true;
+        }
+    }
+
+    if (improved && genBestLoss < bestLoss) {
+        for (let k = 0; k < genBestWeights.length; k++) bestWeights[k] = genBestWeights[k];
+        return genBestLoss;
+    }
+    return bestLoss;
 }
 
 export function optimize(
@@ -249,33 +289,66 @@ export function optimize(
     const gamma = options.gamma ?? 0.01;
     const onProgress = options.onProgress;
 
-    const w = [...initialWeights];
-    let bestWeights = [...w];
-    let bestLoss = computeLossForWeights(w, sequences, _requestRetention, _maxInterval, gamma);
+    const bestWeights = [...initialWeights];
+    const candidate = [...initialWeights];
+    const genBestWeights = [...initialWeights];
+    let bestLoss = computeLossForWeights(bestWeights, sequences, _requestRetention, _maxInterval, gamma);
 
     for (let g = 0; g < generations; g++) {
-        const mutationRate = baseMutationRate * (1 - g / generations);
-        let genBestLoss = bestLoss;
-        let genBestWeights = [...bestWeights];
-
-        for (let i = 1; i < popSize; i++) {
-            const candidate = mutateWeights(bestWeights, mutationRate);
-            const loss = computeLossForWeights(candidate, sequences, _requestRetention, _maxInterval, gamma);
-            if (loss < genBestLoss) {
-                genBestLoss = loss;
-                genBestWeights = [...candidate];
-            }
-        }
-
-        if (genBestLoss < bestLoss) {
-            bestLoss = genBestLoss;
-            bestWeights = [...genBestWeights];
-        }
-
+        bestLoss = stepOptimizationGeneration(
+            bestWeights, bestLoss, candidate, genBestWeights,
+            sequences, _requestRetention, _maxInterval, gamma,
+            popSize, baseMutationRate * (1 - g / generations),
+        );
         if (onProgress) {
-            onProgress({ weights: bestWeights, loss: bestLoss, epoch: g + 1 });
+            onProgress({ weights: [...bestWeights], loss: bestLoss, epoch: g + 1 });
         }
     }
 
-    return { weights: bestWeights, loss: bestLoss, epoch: generations };
+    return { weights: [...bestWeights], loss: bestLoss, epoch: generations };
+}
+
+export async function optimizeAsync(
+    sequences: CardSequence[],
+    initialWeights: readonly number[],
+    _requestRetention: number,
+    _maxInterval: number,
+    options: {
+        populationSize?: number;
+        generations?: number;
+        mutationRate?: number;
+        gamma?: number;
+        isAborted?: () => boolean;
+        onProgress?: (result: OptimizerResult) => void;
+    } = {},
+): Promise<OptimizerResult | null> {
+    const popSize = options.populationSize ?? 30;
+    const generations = options.generations ?? 50;
+    const baseMutationRate = options.mutationRate ?? 1.0;
+    const gamma = options.gamma ?? 0.01;
+    const { isAborted, onProgress } = options;
+
+    const bestWeights = [...initialWeights];
+    const candidate = [...initialWeights];
+    const genBestWeights = [...initialWeights];
+    let bestLoss = computeLossForWeights(bestWeights, sequences, _requestRetention, _maxInterval, gamma);
+
+    for (let g = 0; g < generations; g++) {
+        if (isAborted?.()) return null;
+        bestLoss = stepOptimizationGeneration(
+            bestWeights, bestLoss, candidate, genBestWeights,
+            sequences, _requestRetention, _maxInterval, gamma,
+            popSize, baseMutationRate * (1 - g / generations),
+        );
+        if (onProgress) {
+            onProgress({ weights: [...bestWeights], loss: bestLoss, epoch: g + 1 });
+        }
+        if (typeof window !== 'undefined') {
+            await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+        } else {
+            await Promise.resolve();
+        }
+    }
+
+    return { weights: [...bestWeights], loss: bestLoss, epoch: generations };
 }

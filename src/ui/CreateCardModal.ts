@@ -13,11 +13,13 @@ export class CreateCardModal extends Modal {
     private clozeText = '';
     private targetFile: TFile | null = null;
     private previewEl: HTMLElement | null = null;
+    private isInserting = false;
 
     constructor(app: App, plugin: FSRSFlashcardsPlugin, defaultFile?: TFile) {
         super(app);
         this.plugin = plugin;
-        this.targetFile = defaultFile || this.app.workspace.getActiveFile() || null;
+        const active = this.app.workspace.getActiveFile();
+        this.targetFile = defaultFile || (active?.extension === 'md' ? active : null);
     }
 
     onOpen() {
@@ -207,8 +209,9 @@ export class CreateCardModal extends Modal {
     }
 
     private async handleInsert() {
-        if (!this.targetFile) {
-            new Notice('Please select a target note.');
+        if (this.isInserting) return;
+        if (!this.targetFile || this.targetFile.extension !== 'md') {
+            new Notice('Please select a markdown target note.');
             return;
         }
 
@@ -222,6 +225,7 @@ export class CreateCardModal extends Modal {
             return;
         }
 
+        this.isInserting = true;
         try {
             const cardMarkdown = this.generateCardMarkdown();
 
@@ -242,6 +246,8 @@ export class CreateCardModal extends Modal {
             this.plugin.refreshDashboardView();
         } catch (error: unknown) {
             new Notice(`Could not add card: ${getErrorMessage(error)}`, 7000);
+        } finally {
+            this.isInserting = false;
         }
     }
 }

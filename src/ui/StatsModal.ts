@@ -20,9 +20,9 @@ export class StatsModal extends Modal {
         Chart.register(...registerables);
 
         const stats = this.plugin.dataManager.getDetailedStats();
+        this.renderHeader(stats);
         const chartsContainer = this.contentEl.createDiv({ cls: 'fsrs-stats-charts' });
 
-        this.renderHeader(stats);
         this.renderRetentionCurve(chartsContainer, stats);
         this.renderChartsRow(chartsContainer, stats);
         this.renderHeatmap(chartsContainer, stats);
@@ -394,6 +394,7 @@ export class StatsModal extends Modal {
 
     onClose() {
         this.chartInstances.forEach(chart => chart.destroy());
+        this.chartInstances = [];
         this.contentEl.empty();
     }
 }

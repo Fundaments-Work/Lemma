@@ -1,6 +1,6 @@
 import { App, PluginSettingTab, Setting, Notice } from 'obsidian';
 import { generatorParameters } from 'ts-fsrs';
-import { getDocCount, getErrorMessage, buildAuthenticatedUrl, usesInsecureHttp } from '../data/constants';
+import { getDocCount, getErrorMessage, buildAuthenticatedUrl, sanitizeErrorForDisplay, usesInsecureHttp } from '../data/constants';
 import { DataMigration, type LegacyPluginData } from '../database/DataMigration';
 import { ResetProgressModal } from './ResetProgressModal';
 
@@ -9,6 +9,9 @@ type FSRSFlashcardsPlugin = import('../plugin/main').FSRSFlashcardsPlugin;
 export class FSRSSettingsTab extends PluginSettingTab {
     plugin: FSRSFlashcardsPlugin;
     private activeTab = 'general';
+    private deckTagTimer: number | null = null;
+    private weightsTimer: number | null = null;
+    private syncToggleToken = 0;
     constructor(app: App, plugin: FSRSFlashcardsPlugin) {
         super(app, plugin);
         this.plugin = plugin;
@@ -114,11 +117,21 @@ export class FSRSSettingsTab extends PluginSettingTab {
             .addText((text) => text
                 .setPlaceholder('Flashcards')
                 .setValue(this.plugin.settings.deckTag)
-                .onChange(async (value) => {
+                .onChange((value) => {
                     this.plugin.settings.deckTag = value.trim();
-                    await this.plugin.saveSettings();
-                    await this.plugin.dataManager.buildIndex();
-                    this.plugin.refreshDashboardView();
+                    if (this.deckTagTimer !== null) window.clearTimeout(this.deckTagTimer);
+                    this.deckTagTimer = window.setTimeout(() => {
+                        this.deckTagTimer = null;
+                        void (async () => {
+                            try {
+                                await this.plugin.saveSettings();
+                                await this.plugin.dataManager.buildIndex();
+                                this.plugin.refreshDashboardView();
+                            } catch (error: unknown) {
+                                console.error('Failed to update deck tag:', error);
+                            }
+                        })();
+                    }, 350);
                 }));
 
         new Setting(containerEl)
@@ -167,10 +180,10 @@ export class FSRSSettingsTab extends PluginSettingTab {
         new Setting(containerEl)
             .setName('Migrate to PouchDB')
             .setDesc('Convert your existing data.json to PouchDB format (requires PouchDB to be enabled).')
-            .setDisabled(!this.plugin.settings.usePouchDB)
             .addButton(btn => btn
                 .setButtonText('Migrate now')
                 .setCta()
+                .setDisabled(!this.plugin.settings.usePouchDB)
                 .onClick(async () => {
                     await this.migrateData();
                 }));
@@ -195,17 +208,24 @@ export class FSRSSettingsTab extends PluginSettingTab {
             .addToggle(toggle => toggle
                 .setValue(this.plugin.settings.syncEnabled)
                 .onChange(async (value) => {
+                    const token = ++this.syncToggleToken;
                     this.plugin.settings.syncEnabled = value;
                     await this.plugin.saveSettings();
+                    if (token !== this.syncToggleToken) return;
 
                     const pouchDB = this.plugin.dataManager.getPouchDB();
                     if (value && pouchDB) {
                         await this.setupSync();
+                        if (token !== this.syncToggleToken && !this.plugin.settings.syncEnabled) {
+                            await pouchDB.stopSync();
+                        }
                     } else if (!value && pouchDB) {
                         await pouchDB.stopSync();
                         new Notice('Sync disabled');
                     }
-                    this.display();
+                    if (token === this.syncToggleToken) {
+                        this.display();
+                    }
                 }));
 
         new Setting(containerEl)
@@ -258,9 +278,9 @@ export class FSRSSettingsTab extends PluginSettingTab {
         new Setting(containerEl)
             .setName('Test sync')
             .setDesc('Validate connection and run a one-time sync check from settings')
-            .setDisabled(!this.plugin.settings.usePouchDB)
             .addButton((btn) => btn
                 .setButtonText('Run test')
+                .setDisabled(!this.plugin.settings.usePouchDB)
                 .onClick(async () => {
                     await this.testSyncConnection();
                 }));
@@ -336,17 +356,23 @@ export class FSRSSettingsTab extends PluginSettingTab {
             .setDesc('FSRS model parameters (19 numbers) determining memory stability and difficulty. Can be automatically tuned with the optimizer below.')
             .addTextArea((text) => {
                 text.setValue(this.plugin.settings.fsrsParams.w.join(', '))
-                    .onChange(async (value) => {
-                        try {
-                            const weights = value.split(',').map((entry) => parseFloat(entry.trim()));
-                            if ((weights.length === 19 || weights.length === 17) && weights.every((weight) => !isNaN(weight))) {
-                                this.plugin.settings.fsrsParams.w = weights;
-                                await this.plugin.saveSettings();
-                                this.plugin.dataManager.updateFsrsParameters(this.plugin.settings.fsrsParams);
-                            }
-                        } catch (error: unknown) {
-                            console.error('Invalid FSRS weights format', error);
-                        }
+                    .onChange((value) => {
+                        if (this.weightsTimer !== null) window.clearTimeout(this.weightsTimer);
+                        this.weightsTimer = window.setTimeout(() => {
+                            this.weightsTimer = null;
+                            void (async () => {
+                                try {
+                                    const weights = value.split(',').map((entry) => parseFloat(entry.trim()));
+                                    if ((weights.length === 19 || weights.length === 17) && weights.every((weight) => Number.isFinite(weight))) {
+                                        this.plugin.settings.fsrsParams.w = weights;
+                                        await this.plugin.saveSettings();
+                                        this.plugin.dataManager.updateFsrsParameters(this.plugin.settings.fsrsParams);
+                                    }
+                                } catch (error: unknown) {
+                                    console.error('Invalid FSRS weights format', error);
+                                }
+                            })();
+                        }, 350);
                     });
                 text.inputEl.rows = 5;
                 text.inputEl.addClass('fsrs-weights-textarea');
@@ -454,11 +480,27 @@ export class FSRSSettingsTab extends PluginSettingTab {
         try {
             new Notice('Starting migration... This may take a while for large collections.');
 
-            const legacyData = (await this.plugin.loadData()) as LegacyPluginData | null;
-            if (!legacyData) {
+            const rawData = (await this.plugin.loadData()) as Partial<LegacyPluginData> | null;
+            if (!rawData) {
                 new Notice('No legacy data found to migrate');
                 return;
             }
+            const fallbackSettings = this.plugin.settings;
+            const legacyData: LegacyPluginData = {
+                settings: rawData.settings ?? {
+                    deckTag: fallbackSettings.deckTag,
+                    newCardsPerDay: fallbackSettings.newCardsPerDay,
+                    reviewsPerDay: fallbackSettings.reviewsPerDay,
+                    fontSize: fallbackSettings.fontSize,
+                    fsrsParams: {
+                        request_retention: fallbackSettings.fsrsParams.request_retention,
+                        maximum_interval: fallbackSettings.fsrsParams.maximum_interval,
+                        w: [...fallbackSettings.fsrsParams.w],
+                    },
+                },
+                cardData: rawData.cardData ?? {},
+                reviewHistory: Array.isArray(rawData.reviewHistory) ? rawData.reviewHistory : [],
+            };
 
             const deckMapping: Record<string, { deckId: string; filePath: string }> = {};
             for (const card of this.plugin.dataManager.getAllCards()) {
@@ -477,7 +519,7 @@ export class FSRSSettingsTab extends PluginSettingTab {
             const migration = new DataMigration(pouchDB);
             await migration.migrateFromLegacy(legacyData, deckMapping);
 
-            const verification = await migration.verifyMigration(legacyData);
+            const verification = await migration.verifyMigration(legacyData, deckMapping);
 
             if (verification.success) {
                 new Notice(`Migration successful! Migrated ${verification.stats.migratedCards} cards and ${verification.stats.migratedLogs} reviews.`);
@@ -525,8 +567,8 @@ export class FSRSSettingsTab extends PluginSettingTab {
             await pouchDB.setupSync(syncUrl);
             new Notice('Sync enabled successfully!');
         } catch (error) {
-            console.error('Sync setup failed:', error);
-            new Notice(`Sync setup failed: ${getErrorMessage(error)}`);
+            console.error('Sync setup failed:', sanitizeErrorForDisplay(error));
+            new Notice(`Sync setup failed: ${sanitizeErrorForDisplay(error)}`);
             this.plugin.settings.syncEnabled = false;
             await this.plugin.saveSettings();
         }
@@ -572,8 +614,8 @@ export class FSRSSettingsTab extends PluginSettingTab {
                 10000,
             );
         } catch (error) {
-            console.error('Sync test failed:', error);
-            new Notice(`Sync test failed: ${getErrorMessage(error)}`, 8000);
+            console.error('Sync test failed:', sanitizeErrorForDisplay(error));
+            new Notice(`Sync test failed: ${sanitizeErrorForDisplay(error)}`, 8000);
         }
     }
 

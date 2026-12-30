@@ -73,4 +73,8 @@ export class CustomStudyModal extends Modal {
         this.close();
         new ReviewModal(this.app, this.plugin, queue).open();
     }
+
+    onClose() {
+        this.contentEl.empty();
+    }
 }

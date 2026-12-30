@@ -70,9 +70,12 @@ function detectDelimiter(text: string): string {
 }
 
 function cardMarkdown(card: ImportedCard, id: string): string {
+    const safeCloze = (v: string) => v
+        .replace(/^([ \t]*)---([ \t]*(?:end|card-end|card)[ \t]*---.*|[ \t]*)$/gim, (_m, indent: string, rest: string) => `${indent}-\u200B--${rest}`)
+        .replace(/(^|\n)([ \t]*[^=\n]*?)::(?!\s*==)/g, (m) => m.includes('==c') ? m : m.replace(/::/g, ':\u200B:'));
     const cloze = /==c\d+::/.test(card.front) && !card.back;
     if (cloze) {
-        const singleParagraph = card.front.replace(/\n{2,}/g, '\n');
+        const singleParagraph = safeCloze(card.front.replace(/\n{2,}/g, '\n'));
         return `${singleParagraph} ^${id}`;
     }
     const multiline = /\n/.test(card.front) || /\n/.test(card.back);
@@ -85,7 +88,7 @@ function cardMarkdown(card: ImportedCard, id: string): string {
     // The single-line parser also scans lines inside a block card, so "::" and "---" delimiters are neutralized.
     const safe = (v: string) => v
         .replace(/::/g, ':\u200B:')
-        .replace(/^---(\s*(?:end|card-end|card)\s*---)?$/gim, (m) => `-\u200B${m.slice(1)}`);
+        .replace(/^([ \t]*)---([ \t]*(?:end|card-end|card)[ \t]*---.*|[ \t]*)$/gim, (_m, indent: string, rest: string) => `${indent}-\u200B--${rest}`);
     return `---card--- ^${id}\n${safe(card.front)}\n---\n${safe(card.back)}\n---end---`;
 }
 
@@ -126,6 +129,7 @@ export function convertToLemma(text: string, deckTag: string, makeId: () => stri
 
     // A block card's back runs to the next ---card--- marker, so block cards go last to keep other cards out of it.
     const all = [...lines, ...blocks];
-    const markdown = `---\ntags: [${deckTag}]\n---\n\n${all.join('\n\n')}\n`;
+    const cleanDeckTag = deckTag.trim().replace(/^#/, '') || 'flashcards';
+    const markdown = `---\ntags: [${cleanDeckTag}]\n---\n\n${all.join('\n\n')}\n`;
     return { markdown, cards: all.length, skipped };
 }

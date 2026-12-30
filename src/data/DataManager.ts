@@ -1,9 +1,9 @@
 import { FSRS, Rating, State, createEmptyCard, type Card as FSRSCard } from 'ts-fsrs';
 import { Notice, TFile, type CachedMetadata } from 'obsidian';
 import type { Card, Deck, DeckSettings, FSRSData, FSRSParameters, Gamification, NoteReviewData, PluginData, ReviewLog } from './types';
-import { DEFAULT_SETTINGS, isRecord, cyrb53hex, LEGACY_DATABASE_NAME, getDocsWritten, getErrorMessage, buildAuthenticatedUrl, sanitizeUrlForDisplay } from './constants';
+import { DEFAULT_SETTINGS, isRecord, cyrb53hex, LEGACY_DATABASE_NAME, getDocsWritten, getErrorMessage, buildAuthenticatedUrl, sanitizeErrorForDisplay, sanitizeUrlForDisplay } from './constants';
 import { PouchDBManager } from '../database/PouchDBManager';
-import { buildBackup, type BackupContent } from './backup';
+import { buildBackup, parseCard, parseReviewLogEntry, type BackupContent } from './backup';
 import { buildDeckFolders, buildDeckTagGroups } from './deckFolders';
 
 type FSRSFlashcardsPlugin = import('../plugin/main').FSRSFlashcardsPlugin;
@@ -14,13 +14,157 @@ function getErrorStatus(error: unknown): number | undefined {
     return typeof status === 'number' ? status : undefined;
 }
 
-function stripInlineCode(line: string): string {
-    return line.replace(/`+[^`]*`+/g, '');
+function matchCodeFenceStart(trimmed: string): { char: string; length: number } | null {
+    const match = trimmed.match(/^(`{3,}|~{3,})(.*)$/);
+    if (!match) return null;
+    const marker = match[1];
+    const info = match[2] ?? '';
+    if (marker[0] === '`' && info.includes('`')) return null;
+    return { char: marker[0], length: marker.length };
 }
+
+function isClosingCodeFence(trimmed: string, fence: { char: string; length: number }): boolean {
+    if (trimmed.length < fence.length || trimmed[0] !== fence.char) return false;
+    for (let i = 0; i < trimmed.length; i++) {
+        const ch = trimmed[i];
+        if (ch !== fence.char) {
+            for (let j = i; j < trimmed.length; j++) {
+                if (trimmed[j] !== ' ' && trimmed[j] !== '\t') return false;
+            }
+            return i >= fence.length;
+        }
+    }
+    return true;
+}
+
+function skipCodeOrMath(text: string, i: number): number | null {
+    const ch = text[i];
+    if (ch === '`') {
+        let ticks = 1;
+        while (text[i + ticks] === '`') ticks++;
+        let j = i + ticks;
+        while (j < text.length) {
+            if (text[j] === '`') {
+                let closeTicks = 1;
+                while (text[j + closeTicks] === '`') closeTicks++;
+                if (closeTicks === ticks) return j + closeTicks;
+                j += closeTicks;
+            } else {
+                j++;
+            }
+        }
+        return i + ticks;
+    }
+    if (ch === '$') {
+        const isDouble = text[i + 1] === '$';
+        const delim = isDouble ? '$$' : '$';
+        const closeIdx = text.indexOf(delim, i + delim.length);
+        if (closeIdx !== -1 && (isDouble || !text.slice(i + 1, closeIdx).includes('\n'))) {
+            return closeIdx + delim.length;
+        }
+    }
+    return null;
+}
+
+function findSeparatorOutsideCodeAndMath(text: string, sep: ':::' | '::'): number {
+    let i = 0;
+    while (i < text.length) {
+        if (text[i] === '\\' && i + 1 < text.length) {
+            i += 2;
+            continue;
+        }
+        const jumped = skipCodeOrMath(text, i);
+        if (jumped !== null) {
+            i = jumped;
+            continue;
+        }
+        if (text.startsWith(sep, i)) {
+            if (sep === '::' && text[i + 2] === ':') {
+                i += 3;
+                continue;
+            }
+            return i;
+        }
+        i++;
+    }
+    return -1;
+}
+
+function parseClozeSpans(paragraph: string): Array<{ start: number; end: number; num: string; body: string }> {
+    const spans: Array<{ start: number; end: number; num: string; body: string }> = [];
+    let i = 0;
+    while (i < paragraph.length) {
+        if (paragraph[i] === '`' || paragraph[i] === '$') {
+            const jumped = skipCodeOrMath(paragraph, i);
+            if (jumped !== null) {
+                i = jumped;
+                continue;
+            }
+        }
+        if (paragraph.startsWith('==c', i)) {
+            const headerMatch = paragraph.slice(i).match(/^==c(\d+)::/);
+            if (headerMatch) {
+                let cursor = i + headerMatch[0].length;
+                let closeIdx = -1;
+                while (cursor < paragraph.length) {
+                    if (paragraph[cursor] === '\\' && cursor + 1 < paragraph.length) {
+                        cursor += 2;
+                        continue;
+                    }
+                    if (paragraph[cursor] === '`' || paragraph[cursor] === '$') {
+                        const jumped = skipCodeOrMath(paragraph, cursor);
+                        if (jumped !== null) {
+                            cursor = jumped;
+                            continue;
+                        }
+                    }
+                    if (paragraph[cursor] === '=' && paragraph[cursor + 1] === '=') {
+                        closeIdx = cursor;
+                        break;
+                    }
+                    cursor++;
+                }
+                if (closeIdx !== -1) {
+                    spans.push({
+                        start: i,
+                        end: closeIdx + 2,
+                        num: headerMatch[1],
+                        body: paragraph.slice(i + headerMatch[0].length, closeIdx),
+                    });
+                    i = closeIdx + 2;
+                    continue;
+                }
+            }
+        }
+        i++;
+    }
+    return spans;
+}
+
+function siblingKeysForCard(card: Card): string[] {
+    const keys: string[] = [];
+    if (card.originalText) {
+        keys.push(`t:${card.filePath}\0${card.originalText}`);
+    }
+    if (card.type === 'cloze' && card.id.includes('::')) {
+        keys.push(`c:${card.filePath}\0${card.id.replace(/-\d+(?:~\d+)?$/, '')}`);
+    }
+    return keys;
+}
+
+type DetailedStatsCache = {
+    reviewRevision: number;
+    fsrsKey: string;
+    dayKey: string;
+    retentionCurve: { date: string; predicted: number; actual: number }[];
+    heatmapData: { date: string; count: number }[];
+    intervalBuckets: { label: string; count: number }[];
+};
 
 export class DataManager {
     private plugin: FSRSFlashcardsPlugin;
     private fsrs: FSRS;
+    private fsrsByRetention = new Map<number, FSRS>();
     private decks: Map<string, Deck> = new Map();
     private cards: Map<string, Card> = new Map();
     private fsrsDataStore: Record<string, FSRSData> = {};
@@ -29,12 +173,16 @@ export class DataManager {
     private pouchDB: PouchDBManager | null = null;
     private migrationCompleted: boolean = false;
     private isLoaded: boolean = false;
+    private loadPromise: Promise<void> | null = null;
     private fileMtimes: Map<string, number> = new Map();
-    private lineStartsCache: { content: string; starts: number[] } | null = null;
+    private indexedEmptyDecks = new Set<string>();
+    private fileUpdateLocks = new Map<string, Promise<boolean>>();
+    private indexQueue: Promise<void> = Promise.resolve();
     private firstReviewAt: Map<string, number> | null = null;
     private undoStack: Array<{ card: Card; previous: FSRSData | undefined; timestamp: number; gamification: Gamification }> = [];
     private backgroundTasks = new Set<Promise<unknown>>();
     private pouchQueue: Promise<void> = Promise.resolve();
+    private maintenanceQueue: Promise<void> = Promise.resolve();
     private saveQueue: Promise<void> = Promise.resolve();
     private syncRefreshQueue: Promise<void> | null = null;
     private syncRevision = 0;
@@ -44,6 +192,7 @@ export class DataManager {
     private databaseError: string | null = null;
     private saveFailureNotice: Notice | null = null;
     private dashboardScrollTop = 0;
+    private detailedStatsCache: DetailedStatsCache | null = null;
 
     constructor(plugin: FSRSFlashcardsPlugin) {
         this.plugin = plugin;
@@ -80,6 +229,27 @@ export class DataManager {
         return ts;
     }
 
+    private enqueuePouch<T>(task: () => Promise<T>): Promise<T> {
+        const pending = this.pouchQueue.then(task);
+        this.pouchQueue = pending.then(() => undefined, () => undefined);
+        return this.trackOperation(pending);
+    }
+
+    private enqueueMaintenance<T>(task: () => Promise<T>): Promise<T> {
+        const pending = this.maintenanceQueue.then(async () => {
+            await this.ensureLoadedIfPending();
+            await this.pouchQueue;
+            return task();
+        });
+        this.maintenanceQueue = pending.then(() => undefined, () => undefined);
+        return this.trackOperation(pending);
+    }
+
+    private async ensureLoadedIfPending(): Promise<void> {
+        if (!this.isLoaded && this.loadPromise) {
+            await this.loadPromise.catch(() => {});
+        }
+    }
     private trackOperation<T>(pending: Promise<T>): Promise<T> {
         this.backgroundTasks.add(pending);
         void pending.then(() => this.backgroundTasks.delete(pending), () => this.backgroundTasks.delete(pending));
@@ -152,8 +322,8 @@ export class DataManager {
                 await this.pouchDB.setupSync(syncUrl);
                 new Notice('Sync initialized successfully');
             } catch (error) {
-                console.error('Failed to initialize sync:', error);
-                new Notice(`Sync initialization failed: ${getErrorMessage(error)}`);
+                console.error('Failed to initialize sync:', sanitizeErrorForDisplay(error));
+                new Notice(`Sync initialization failed: ${sanitizeErrorForDisplay(error)}`);
             }
         }
     }
@@ -168,20 +338,37 @@ export class DataManager {
         this.saveFailureNotice?.hide();
         this.saveFailureNotice = null;
         await this.stopSync();
-        await Promise.allSettled(this.backgroundTasks);
+        while (this.backgroundTasks.size > 0 || this.syncRefreshQueue) {
+            const pending: Promise<unknown>[] = [...this.backgroundTasks];
+            if (this.syncRefreshQueue) pending.push(this.syncRefreshQueue);
+            await Promise.allSettled(pending);
+        }
+        await this.maintenanceQueue;
+        await this.pouchQueue;
         await this.saveQueue;
         if (this.pouchDB) {
             await this.pouchDB.close();
         }
     }
 
-    async load() {
+    load(): Promise<void> {
+        if (this.loadPromise) return this.loadPromise;
+        this.loadPromise = this.performLoad();
+        return this.loadPromise;
+    }
+
+    private async performLoad(): Promise<void> {
         let restorePouchDB = false;
         if (this.plugin.settings.usePouchDB && this.pouchDB) {
             await this.loadFromPouchDB();
             if (Object.keys(this.fsrsDataStore).length === 0 && this.reviewHistory.length === 0) {
-                await this.loadFromLegacyJSON();
-                restorePouchDB = true;
+                const hasHistory = typeof this.pouchDB.hasDocumentHistory === 'function'
+                    ? await this.pouchDB.hasDocumentHistory()
+                    : false;
+                if (!hasHistory) {
+                    await this.loadFromLegacyJSON();
+                    restorePouchDB = Object.keys(this.fsrsDataStore).length > 0 || this.reviewHistory.length > 0;
+                }
             }
         } else {
             await this.loadFromLegacyJSON();
@@ -211,9 +398,11 @@ export class DataManager {
         this.syncRevision++;
         if (this.syncRefreshQueue) return this.syncRefreshQueue;
         const pending = Promise.resolve().then(async () => {
+            await this.ensureLoadedIfPending();
             if (!this.pouchDB) return;
             for (;;) {
-                await Promise.allSettled(this.backgroundTasks);
+                await this.maintenanceQueue;
+                await this.pouchQueue;
                 if (this.databaseError) throw new Error('Retry saving local progress before applying sync changes.');
                 const revision = this.reviewRevision;
                 const syncRevision = this.syncRevision;
@@ -227,10 +416,12 @@ export class DataManager {
                 const logXp = (log: ReviewLog) => log.xp ?? 10 * log.rating;
                 const gained = logs.filter(log => !oldKeys.has(`${log.cardId}|${log.timestamp}`)).reduce((sum, log) => sum + logXp(log), 0);
                 const removed = this.reviewHistory.filter(log => !newKeys.has(`${log.cardId}|${log.timestamp}`)).reduce((sum, log) => sum + logXp(log), 0);
-                const totalXp = Math.max(0, this.plugin.settings.gamification.totalXp + gained - removed);
+                const prevG = this.plugin.settings.gamification;
+                const totalXp = Math.max(0, prevG.totalXp + gained - removed);
                 this.fsrsDataStore = states;
                 this.reviewHistory = logs.slice().sort((a, b) => a.timestamp - b.timestamp);
                 this.firstReviewAt = null;
+                this.detailedStatsCache = null;
                 this.undoStack = [];
                 for (const card of this.cards.values()) card.fsrsData = states[card.id];
                 for (const note of this.noteReviews.values()) note.fsrsData = states[`note::${note.filePath}`];
@@ -265,23 +456,44 @@ export class DataManager {
     private async loadFromLegacyJSON() {
         console.debug('Loading data from legacy JSON...');
         const data = (await this.plugin.loadData()) as PluginData | null;
-        const cardData = data?.cardData || {};
-        for (const cardId in cardData) {
-            const card = cardData[cardId];
-            if (card.due) card.due = new Date(card.due);
-            if (card.last_review) card.last_review = new Date(card.last_review);
+        const validatedCards: Record<string, FSRSData> = {};
+        if (isRecord(data?.cardData)) {
+            for (const [cardId, rawCard] of Object.entries(data.cardData)) {
+                const parsed = parseCard(rawCard);
+                if (parsed) {
+                    validatedCards[cardId] = parsed;
+                } else {
+                    console.warn(`Skipping malformed card state in legacy data: ${cardId}`);
+                }
+            }
         }
-        this.fsrsDataStore = cardData;
-        this.reviewHistory = (data?.reviewHistory || []).slice().sort((a, b) => a.timestamp - b.timestamp);
+        this.fsrsDataStore = validatedCards;
+        const validatedHistory: ReviewLog[] = [];
+        if (Array.isArray(data?.reviewHistory)) {
+            for (const entry of data.reviewHistory) {
+                const parsed = parseReviewLogEntry(entry);
+                if (parsed) validatedHistory.push(parsed);
+            }
+        }
+        this.reviewHistory = validatedHistory.sort((a, b) => a.timestamp - b.timestamp);
         this.firstReviewAt = null;
+        this.detailedStatsCache = null;
     }
 
     save(): Promise<void> {
-        const snapshot = JSON.parse(JSON.stringify({
-            settings: this.plugin.settings,
-            cardData: this.fsrsDataStore,
-            reviewHistory: this.reviewHistory,
-        })) as PluginData;
+        const s = this.plugin.settings;
+        const snapshot: PluginData = {
+            settings: {
+                ...s,
+                fsrsParams: {
+                    ...s.fsrsParams,
+                    w: [...s.fsrsParams.w],
+                },
+                gamification: { ...s.gamification },
+            },
+            cardData: { ...this.fsrsDataStore },
+            reviewHistory: this.reviewHistory.slice(),
+        };
         // Serialize independent saves so an older write cannot overwrite newer review progress.
         const pending = this.saveQueue.then(async () => {
             try {
@@ -323,17 +535,16 @@ export class DataManager {
     }
 
     retrySave(): Promise<void> {
-        return this.trackOperation(this.retrySaveProgress());
+        return this.enqueueMaintenance(() => this.retrySaveProgress());
     }
 
     private async retrySaveProgress(): Promise<void> {
-        await Promise.allSettled(this.backgroundTasks);
         if (this.databaseError && this.pouchDB) {
             const states = Object.entries(this.fsrsDataStore).map(([cardId, fsrs]) => {
                 const card = this.cards.get(cardId);
                 return { cardId, fsrs, deckId: card?.deckId ?? '', filePath: card?.filePath ?? (cardId.startsWith('note::') ? cardId.slice(6) : '') };
             });
-            await this.pouchDB.replaceReviewProgress(states, this.reviewHistory);
+            await this.enqueuePouch(() => this.pouchDB!.replaceReviewProgress(states, this.reviewHistory));
             this.databaseError = null;
         }
         await this.save();
@@ -348,12 +559,12 @@ export class DataManager {
     }
 
     importBackup(content: BackupContent): Promise<{ cards: number; matched: number; reviews: number; skipped: number }> {
-        return this.trackOperation(this.importBackupProgress(content));
+        return this.enqueueMaintenance(() => this.importBackupProgress(content));
     }
 
     private async importBackupProgress(content: BackupContent): Promise<{ cards: number; matched: number; reviews: number; skipped: number }> {
         this.reviewRevision++;
-        await Promise.allSettled(this.backgroundTasks);
+        this.detailedStatsCache = null;
         const states: Array<{ cardId: string; deckId: string; filePath: string; fsrs: FSRSData }> = [];
         let matched = 0;
         for (const [cardId, data] of Object.entries(content.cardData)) {
@@ -390,8 +601,9 @@ export class DataManager {
             logs.push(log);
         }
         if (logs.length > 0) {
-            this.reviewHistory = [...this.reviewHistory, ...logs].sort((a, b) => a.timestamp - b.timestamp);
+            this.detailedStatsCache = null;
             this.firstReviewAt = null;
+            this.reviewHistory = [...this.reviewHistory, ...logs].sort((a, b) => a.timestamp - b.timestamp);
         }
 
         const g = content.gamification;
@@ -401,7 +613,7 @@ export class DataManager {
         this.reconcileGamification();
 
         if (this.plugin.settings.usePouchDB && this.pouchDB) {
-            await this.pouchDB.importData(states, logs);
+            await this.enqueuePouch(() => this.pouchDB!.importData(states, logs));
         }
         await this.save();
         this.recalculateAllDeckStats();
@@ -410,23 +622,30 @@ export class DataManager {
 
     updateFsrsParameters(params: FSRSParameters) {
         this.fsrs = new FSRS(params);
+        this.fsrsByRetention.clear();
+        this.detailedStatsCache = null;
     }
 
-    async buildIndex() {
-        console.debug('FSRS: Building index...');
-        this.decks.clear();
-        this.cards.clear();
-        this.noteReviews.clear();
-        this.fileMtimes.clear();
-        for (const file of this.plugin.app.vault.getMarkdownFiles()) {
-            try {
-                await this.updateFile(file);
-            } catch (error: unknown) {
-                console.error(`Failed to index file ${file.path}:`, error);
+    buildIndex(): Promise<void> {
+        const pending = this.indexQueue.then(async () => {
+            console.debug('FSRS: Building index...');
+            this.decks.clear();
+            this.cards.clear();
+            this.noteReviews.clear();
+            this.fileMtimes.clear();
+            this.indexedEmptyDecks.clear();
+            for (const file of this.plugin.app.vault.getMarkdownFiles()) {
+                try {
+                    await this.updateFile(file);
+                } catch (error: unknown) {
+                    console.error(`Failed to index file ${file.path}:`, error);
+                }
             }
-        }
-        this.recalculateAllDeckStats();
-        console.debug(`FSRS: Index complete. Found ${this.decks.size} decks and ${this.cards.size} cards.`);
+            this.recalculateAllDeckStats();
+            console.debug(`FSRS: Index complete. Found ${this.decks.size} decks and ${this.cards.size} cards.`);
+        });
+        this.indexQueue = pending.catch(() => {});
+        return pending;
     }
 
     getDeckId(path: string): string {
@@ -444,13 +663,10 @@ export class DataManager {
             const fmTags = frontmatter.tags ?? frontmatter.tag;
             if (typeof fmTags === 'string') {
                 const trimmed = fmTags.toLowerCase().trim();
-                if (trimmed === bareTag || trimmed === hashTag) return true;
-                if (trimmed.includes(',')) {
-                    const parts = trimmed.split(',');
-                    for (let i = 0; i < parts.length; i++) {
-                        const p = parts[i].trim();
-                        if (p === bareTag || p === hashTag) return true;
-                    }
+                const parts = trimmed.includes(',') ? trimmed.split(',') : trimmed.split(/\s+/);
+                for (let i = 0; i < parts.length; i++) {
+                    const p = parts[i].trim();
+                    if (p === bareTag || p === hashTag) return true;
                 }
             } else if (Array.isArray(fmTags)) {
                 for (let i = 0; i < fmTags.length; i++) {
@@ -511,45 +727,61 @@ export class DataManager {
         return ordered.find(tag => tag.toLowerCase() !== bareDeckTag);
     }
 
+    private findFrontmatterEnd(lines: string[]): number {
+        if (lines.length === 0 || lines[0].trim() !== '---') return -1;
+        for (let i = 1; i < lines.length; i++) {
+            const trimmed = lines[i].trim();
+            if (trimmed === '---' || trimmed === '...') return i;
+        }
+        return -1;
+    }
+
+    private findMathBlockEnd(lines: string[], startLine: number): number {
+        for (let i = startLine + 1; i < lines.length; i++) {
+            const trimmed = lines[i].trim();
+            if (trimmed === '$$' || trimmed.endsWith('$$')) return i;
+        }
+        return -1;
+    }
+
     private buildHeadingBreadcrumbs(lines: string[]): (string | undefined)[] {
         const breadcrumbs = new Array<string | undefined>(lines.length);
         const headingStack: string[] = [];
-        let inFrontmatter = false;
-        let inCodeBlock = false;
+        const frontmatterEnd = this.findFrontmatterEnd(lines);
+        let inCodeFence: { char: string; length: number } | null = null;
 
         for (let i = 0; i < lines.length; i++) {
             const line = lines[i];
             const trimmed = line.trim();
 
-            if (i === 0 && trimmed === '---') {
-                inFrontmatter = true;
-                breadcrumbs[i] = undefined;
-                continue;
-            }
-            if (inFrontmatter) {
-                if (trimmed === '---') {
-                    inFrontmatter = false;
-                }
+            if (i <= frontmatterEnd) {
                 breadcrumbs[i] = undefined;
                 continue;
             }
 
-            if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
-                inCodeBlock = !inCodeBlock;
+            if (inCodeFence) {
+                if (isClosingCodeFence(trimmed, inCodeFence)) {
+                    inCodeFence = null;
+                }
                 breadcrumbs[i] = headingStack.length > 0 ? headingStack.join(' > ') : undefined;
                 continue;
             }
 
-            if (!inCodeBlock) {
-                const headingMatch = line.match(/^(#{1,6})\s+(.+)/);
-                if (headingMatch) {
-                    const level = headingMatch[1].length;
-                    const text = headingMatch[2].trim();
-                    while (headingStack.length >= level) {
-                        headingStack.pop();
-                    }
-                    headingStack.push(text);
+            const fenceStart = matchCodeFenceStart(trimmed);
+            if (fenceStart) {
+                inCodeFence = fenceStart;
+                breadcrumbs[i] = headingStack.length > 0 ? headingStack.join(' > ') : undefined;
+                continue;
+            }
+
+            const headingMatch = line.match(/^(#{1,6})\s+(.+)/);
+            if (headingMatch) {
+                const level = headingMatch[1].length;
+                const text = headingMatch[2].trim();
+                while (headingStack.length >= level) {
+                    headingStack.pop();
                 }
+                headingStack.push(text);
             }
 
             breadcrumbs[i] = headingStack.length > 0 ? headingStack.join(' > ') : undefined;
@@ -558,25 +790,20 @@ export class DataManager {
         return breadcrumbs;
     }
 
-    private findCardContext(content: string, breadcrumbs: (string | undefined)[], searchText: string): string | undefined {
-        const idx = content.indexOf(searchText);
-        if (idx < 0) return undefined;
-        if (this.lineStartsCache?.content !== content) {
-            const starts = [0];
-            for (let i = content.indexOf('\n'); i >= 0; i = content.indexOf('\n', i + 1)) starts.push(i + 1);
-            this.lineStartsCache = { content, starts };
-        }
-        const starts = this.lineStartsCache.starts;
-        let lo = 0;
-        let hi = starts.length - 1;
-        while (lo < hi) {
-            const mid = (lo + hi + 1) >> 1;
-            if (starts[mid] <= idx) lo = mid; else hi = mid - 1;
-        }
-        return lo < breadcrumbs.length ? breadcrumbs[lo] : undefined;
+    updateFile(file: TFile): Promise<boolean> {
+        const path = file.path;
+        const previous = this.fileUpdateLocks.get(path) ?? Promise.resolve(false);
+        const next = previous.catch(() => false).then(() => this.performUpdateFile(file));
+        this.fileUpdateLocks.set(path, next);
+        void next.finally(() => {
+            if (this.fileUpdateLocks.get(path) === next) {
+                this.fileUpdateLocks.delete(path);
+            }
+        });
+        return next;
     }
 
-    async updateFile(file: TFile): Promise<boolean> {
+    private async performUpdateFile(file: TFile): Promise<boolean> {
         const deckId = this.getDeckId(file.path);
         const cache = this.plugin.app.metadataCache.getFileCache(file);
         const deckTag = `#${this.plugin.settings.deckTag}`;
@@ -586,13 +813,15 @@ export class DataManager {
         const isReview = this.hasTag(cache, reviewTag);
 
         const hadDeck = this.decks.has(deckId);
+        const wasDeckNote = hadDeck || this.indexedEmptyDecks.has(file.path);
         const hadReview = this.noteReviews.has(file.path);
 
         if (!isDeck && !isReview) {
-            if (!hadDeck && !hadReview) {
+            if (!wasDeckNote && !hadReview) {
                 return false;
             }
             if (hadDeck) this.removeDeck(deckId, false);
+            this.indexedEmptyDecks.delete(file.path);
             if (hadReview) this.noteReviews.delete(file.path);
             this.fileMtimes.delete(file.path);
             return true;
@@ -600,7 +829,7 @@ export class DataManager {
 
         const currentMtime = file.stat?.mtime ?? 0;
         const previousMtime = this.fileMtimes.get(file.path);
-        if (currentMtime > 0 && previousMtime === currentMtime && (hadDeck === isDeck) && (hadReview === isReview)) {
+        if (currentMtime > 0 && previousMtime === currentMtime && (wasDeckNote === isDeck) && (hadReview === isReview)) {
             return false;
         }
 
@@ -624,13 +853,20 @@ export class DataManager {
             const ignoredLines = this.computeIgnoredLines(lines);
 
             const inBasicCard = this.parseBasicCards(content, lines, breadcrumbs, file.path, deckId, newDeck, ignoredLines);
-            this.parseSingleLineCards(lines, breadcrumbs, file.path, deckId, newDeck, inBasicCard, ignoredLines);
+            const multilineClozeLines = this.computeMultilineClozeLines(lines, inBasicCard, ignoredLines);
+            this.parseSingleLineCards(lines, breadcrumbs, file.path, deckId, newDeck, inBasicCard, ignoredLines, multilineClozeLines);
             this.parseClozeCards(content, lines, breadcrumbs, file.path, deckId, newDeck, inBasicCard, ignoredLines);
 
-            if (newDeck.cardIds.size > 0) this.decks.set(deckId, newDeck);
+            if (newDeck.cardIds.size > 0) {
+                this.decks.set(deckId, newDeck);
+                this.indexedEmptyDecks.delete(file.path);
+            } else {
+                this.indexedEmptyDecks.add(file.path);
+            }
             stateChanged = true;
-        } else if (hadDeck) {
-            this.removeDeck(deckId, false);
+        } else if (wasDeckNote) {
+            if (hadDeck) this.removeDeck(deckId, false);
+            this.indexedEmptyDecks.delete(file.path);
             stateChanged = true;
         }
 
@@ -723,67 +959,114 @@ export class DataManager {
         const deck = this.decks.get(card.deckId);
         const retention = deck?.settings?.requestRetention;
         if (retention !== undefined && retention !== this.plugin.settings.fsrsParams.request_retention) {
-            return new FSRS({
-                ...this.plugin.settings.fsrsParams,
-                request_retention: retention,
-            });
+            let cached = this.fsrsByRetention.get(retention);
+            if (!cached) {
+                cached = new FSRS({
+                    ...this.plugin.settings.fsrsParams,
+                    request_retention: retention,
+                });
+                this.fsrsByRetention.set(retention, cached);
+            }
+            return cached;
         }
         return this.fsrs;
     }
 
     private computeIgnoredLines(lines: string[]): boolean[] {
         const ignored = new Array<boolean>(lines.length).fill(false);
-        let inFrontmatter = false;
-        let inCodeFence: string | null = null;
-        let inMathBlock = false;
+        const frontmatterEnd = this.findFrontmatterEnd(lines);
+        let inCodeFence: { char: string; length: number } | null = null;
+        let mathEndLine = -1;
 
         for (let i = 0; i < lines.length; i++) {
             const trimmed = lines[i].trim();
 
-            if (i === 0 && trimmed === '---') {
-                inFrontmatter = true;
+            if (i <= frontmatterEnd) {
                 ignored[i] = true;
-                continue;
-            }
-            if (inFrontmatter) {
-                ignored[i] = true;
-                if (trimmed === '---') {
-                    inFrontmatter = false;
-                }
                 continue;
             }
 
             if (inCodeFence) {
                 ignored[i] = true;
-                if (trimmed.startsWith(inCodeFence)) {
+                if (isClosingCodeFence(trimmed, inCodeFence)) {
                     inCodeFence = null;
                 }
                 continue;
             }
 
-            if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
-                inCodeFence = trimmed.slice(0, 3);
+            const fenceStart = matchCodeFenceStart(trimmed);
+            if (fenceStart) {
+                inCodeFence = fenceStart;
                 ignored[i] = true;
                 continue;
             }
 
-            if (inMathBlock) {
+            if (i <= mathEndLine) {
                 ignored[i] = true;
-                if (trimmed.startsWith('$$') || trimmed.endsWith('$$')) {
-                    inMathBlock = false;
-                }
                 continue;
             }
 
             if (trimmed.startsWith('$$')) {
-                ignored[i] = true;
-                if (trimmed.length === 2 || !trimmed.endsWith('$$')) {
-                    inMathBlock = true;
+                const closeInSameLine = trimmed.indexOf('$$', 2);
+                if (closeInSameLine !== -1) {
+                    // Only ignore standalone $$...$$ display math lines; preserve card lines like $$E=mc^2$$::Energy
+                    if (closeInSameLine === trimmed.length - 2) {
+                        ignored[i] = true;
+                    }
+                } else {
+                    const end = this.findMathBlockEnd(lines, i);
+                    if (end !== -1) {
+                        ignored[i] = true;
+                        mathEndLine = end;
+                    }
                 }
             }
         }
 
         return ignored;
+    }
+
+    private computeMultilineClozeLines(lines: string[], inBasicCard: boolean[], ignoredLines: boolean[]): boolean[] {
+        const clozeLine = new Array<boolean>(lines.length).fill(false);
+        let paraLines: number[] = [];
+        const flush = () => {
+            if (paraLines.length === 0) return;
+            const text = paraLines.map((idx) => lines[idx]).join('\n');
+            const spans = parseClozeSpans(text);
+            if (spans.length > 0) {
+                const lineOffsets: number[] = [];
+                let offset = 0;
+                for (const idx of paraLines) {
+                    lineOffsets.push(offset);
+                    offset += lines[idx].length + 1;
+                }
+                for (const span of spans) {
+                    let startPos = 0;
+                    let endPos = 0;
+                    for (let k = 0; k < lineOffsets.length; k++) {
+                        if (lineOffsets[k] <= span.start) startPos = k;
+                        if (lineOffsets[k] < span.end) endPos = k;
+                    }
+                    if (endPos > startPos) {
+                        for (let k = startPos; k <= endPos; k++) {
+                            clozeLine[paraLines[k]] = true;
+                        }
+                    }
+                }
+            }
+            paraLines = [];
+        };
+
+        for (let i = 0; i < lines.length; i++) {
+            const trimmed = lines[i].trim();
+            if (inBasicCard[i] || ignoredLines[i] || !trimmed || /^---\s*(?:end|card-end|card)\s*---$/i.test(trimmed) || trimmed === '---') {
+                flush();
+            } else {
+                paraLines.push(i);
+            }
+        }
+        flush();
+        return clozeLine;
     }
 
     private uniqueCardId(baseId: string, newDeck: Deck): string {
@@ -793,10 +1076,20 @@ export class DataManager {
         return `${baseId}~${suffix}`;
     }
 
-    private parseSingleLineCards(lines: string[], breadcrumbs: (string | undefined)[], filePath: string, deckId: string, newDeck: Deck, inBasicCard?: boolean[], ignoredLines?: boolean[]) {
+    private parseSingleLineCards(
+        lines: string[],
+        breadcrumbs: (string | undefined)[],
+        filePath: string,
+        deckId: string,
+        newDeck: Deck,
+        inBasicCard?: boolean[],
+        ignoredLines?: boolean[],
+        multilineClozeLines?: boolean[],
+    ) {
         for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
             if (inBasicCard && inBasicCard[lineIdx]) continue;
             if (ignoredLines && ignoredLines[lineIdx]) continue;
+            if (multilineClozeLines && multilineClozeLines[lineIdx]) continue;
             const line = lines[lineIdx];
             const trimmed = line.trim();
             if (!trimmed) continue;
@@ -807,8 +1100,9 @@ export class DataManager {
             // Skip lines that contain cloze syntax (==c#::)
             if (/==c\d+::/.test(trimmed)) continue;
 
-            // Ignore :: inside inline code spans when detecting single-line cards
-            if (!stripInlineCode(trimmed).includes('::')) continue;
+            const reversedIdxCheck = findSeparatorOutsideCodeAndMath(trimmed, ':::');
+            const basicIdxCheck = reversedIdxCheck === -1 ? findSeparatorOutsideCodeAndMath(trimmed, '::') : -1;
+            if (reversedIdxCheck === -1 && basicIdxCheck === -1) continue;
 
             // Extract optional block ID from end of line: ^identifier
             const blockIdMatch = trimmed.match(/\s+\^([a-zA-Z0-9-]+)\s*$/);
@@ -819,11 +1113,11 @@ export class DataManager {
             const isTypeIn = /(?:^|\s)\?type(?:\s|$)/.test(cardText);
             cardText = cardText.replace(/(?:^|\s)\?type(?=\s|$)/g, ' ').trim();
 
-            // Reversed single-line: Q:::A
-            const reversedMatch = cardText.match(/^([^:].*?):::(.*)$/);
-            if (reversedMatch) {
-                const front = reversedMatch[1].trim();
-                const back = reversedMatch[2].trim();
+            // Reversed single-line: Q:::A (matched outside inline code & math spans)
+            const reversedIdx = findSeparatorOutsideCodeAndMath(cardText, ':::');
+            if (reversedIdx > 0) {
+                const front = cardText.slice(0, reversedIdx).trim();
+                const back = cardText.slice(reversedIdx + 3).trim();
                 if (!front || !back) continue;
 
                 const rType = isTypeIn ? 'typein' : 'reversed';
@@ -847,11 +1141,11 @@ export class DataManager {
                 continue;
             }
 
-            // Basic single-line: Q::A
-            const basicMatch = cardText.match(/^([^:].*?)::(?!:)(.*)$/);
-            if (basicMatch) {
-                const front = basicMatch[1].trim();
-                const back = basicMatch[2].trim();
+            // Basic single-line: Q::A (matched outside inline code & math spans)
+            const basicIdx = findSeparatorOutsideCodeAndMath(cardText, '::');
+            if (basicIdx > 0) {
+                const front = cardText.slice(0, basicIdx).trim();
+                const back = cardText.slice(basicIdx + 2).trim();
                 if (!front || !back) continue;
 
                 const bType = isTypeIn ? 'typein' : 'basic';
@@ -886,8 +1180,13 @@ export class DataManager {
         for (let i = 0; i < lines.length; i++) {
             const line = lines[i];
             const trimmed = line.trim();
+            const isIgnored = Boolean(ignoredLines && ignoredLines[i]);
 
-            if (currentStart === -1 && ignoredLines && ignoredLines[i]) {
+            if (isIgnored) {
+                if (currentStart !== -1) {
+                    inBasicCard[i] = true;
+                    currentCardLines.push(line);
+                }
                 continue;
             }
 
@@ -915,34 +1214,60 @@ export class DataManager {
 
         for (const block of cardBlocks) {
             const blockText = block.lines.join('\n');
-            const match = blockText.match(/^[ \t]*---\s*card\s*---[ \t]*(.*)$/im);
+            const firstLine = block.lines[0] ?? '';
+            const match = firstLine.match(/^[ \t]*---\s*card\s*---[ \t]*(.*)$/i);
             if (!match) continue;
 
-            const afterCardHeader = match[1].trim();
-            const restOfBlock = blockText.slice(match.index! + match[0].length);
-            const cardBody = afterCardHeader ? (afterCardHeader + '\n' + restOfBlock) : restOfBlock;
-
-            const dividerMatch = cardBody.match(/(?:^|\r?\n)[ \t]*---[ \t]*(?:\r?\n|$)/);
-            if (!dividerMatch || dividerMatch.index === undefined) continue;
-
-            const frontPart = cardBody.slice(0, dividerMatch.index);
-            let backPart = cardBody.slice(dividerMatch.index + dividerMatch[0].length);
-
-            const endMatch = backPart.match(/(?:^|\r?\n)[ \t]*---\s*(?:end|card-end)\s*---[ \t]*(?:\r?\n|$)/i);
-            if (endMatch && endMatch.index !== undefined) {
-                backPart = backPart.slice(0, endMatch.index);
+            let afterCardHeader = match[1].trim();
+            let headerBlockId: string | null = null;
+            const headerIdMatch = afterCardHeader.match(/(?:^|\s)\^([a-zA-Z0-9-]+)\s*$/);
+            if (headerIdMatch) {
+                headerBlockId = headerIdMatch[1];
+                afterCardHeader = afterCardHeader.slice(0, headerIdMatch.index).trim();
             }
+
+            const bodyLines = block.lines.slice(1);
+            if (bodyLines.length > 0 && /^[ \t]*---\s*(?:end|card-end)\s*---[ \t]*$/i.test(bodyLines[bodyLines.length - 1])) {
+                bodyLines.pop();
+            }
+            if (afterCardHeader) bodyLines.unshift(afterCardHeader);
+
+            let dividerLineIdx = -1;
+            let fence: { char: string; length: number } | null = null;
+            for (let k = 0; k < bodyLines.length; k++) {
+                const t = bodyLines[k].trim();
+                if (fence) {
+                    if (isClosingCodeFence(t, fence)) fence = null;
+                    continue;
+                }
+                const startFence = matchCodeFenceStart(t);
+                if (startFence) {
+                    fence = startFence;
+                    continue;
+                }
+                if (t === '---') {
+                    dividerLineIdx = k;
+                    break;
+                }
+            }
+            if (dividerLineIdx === -1) continue;
+
+            const frontPart = bodyLines.slice(0, dividerLineIdx).join('\n');
+            const backPart = bodyLines.slice(dividerLineIdx + 1).join('\n');
 
             const isTypeIn = /(?:^|\s)\?type(?:\s|$)/.test(frontPart);
             const cleanFront = frontPart.replace(/(?:^|\s)\?type(?=\s|$)/g, ' ').trim();
 
-            const blockIdMatch = cleanFront.match(/(?:^|\s)\^([a-zA-Z0-9-]+)\s*$/m);
+            const blockIdMatch = headerBlockId ? null : cleanFront.match(/(?:^|\s)\^([a-zA-Z0-9-]+)\s*$/);
+            const resolvedBlockId = headerBlockId ?? (blockIdMatch ? blockIdMatch[1] : null);
             let rawCardId: string;
-            let front = cleanFront.trim();
+            let front = cleanFront;
 
-            if (blockIdMatch) {
-                rawCardId = `${deckId}::${blockIdMatch[1]}`;
-                front = cleanFront.replace(/(?:^|\s)\^([a-zA-Z0-9-]+)\s*$/m, '').trim();
+            if (resolvedBlockId) {
+                rawCardId = `${deckId}::${resolvedBlockId}`;
+                if (blockIdMatch) {
+                    front = cleanFront.slice(0, blockIdMatch.index).trim();
+                }
             } else {
                 rawCardId = cyrb53hex(filePath + '::' + front);
             }
@@ -951,7 +1276,7 @@ export class DataManager {
             if (!front || !back) continue;
 
             const cardId = this.uniqueCardId(rawCardId, newDeck);
-            const context = breadcrumbs[block.startLine] ?? this.findCardContext(content, breadcrumbs, blockText);
+            const context = breadcrumbs[block.startLine];
 
             const card: Card = {
                 id: cardId,
@@ -1003,16 +1328,15 @@ export class DataManager {
         }
 
         for (const { text: paragraph, startLine } of nonBasicParagraphs) {
-            const clozeRegex = /==c(\d+)::(.*?)==/gs;
-            const clozes = [...paragraph.matchAll(clozeRegex)];
+            const spans = parseClozeSpans(paragraph);
 
-            if (clozes.length === 0) continue;
+            if (spans.length === 0) continue;
 
             const blockIdMatch = paragraph.match(/(?:^|\s)\^([a-zA-Z0-9-]+)\s*$/);
-            const context = breadcrumbs[startLine] ?? this.findCardContext(content, breadcrumbs, paragraph);
+            const context = breadcrumbs[startLine];
 
             // Deduplicate cloze numbers (e.g. multiple ==c1::...== share the same card)
-            const clozeNumbers = [...new Set(clozes.map(m => m[1]))];
+            const clozeNumbers = [...new Set(spans.map(s => s.num))];
 
             clozeNumbers.forEach(clozeNum => {
                 let rawCardId: string;
@@ -1023,20 +1347,24 @@ export class DataManager {
                 }
                 const cardId = this.uniqueCardId(rawCardId, newDeck);
 
-                const front = paragraph.replace(/==c(\d+)::(.*?)==/gs, (_match: string, num: string, body: string): string => {
-                    const colonIdx = body.indexOf('::');
-                    const answer = colonIdx !== -1 ? body.slice(0, colonIdx) : body;
-                    const hint = colonIdx !== -1 ? body.slice(colonIdx + 2) : '';
-                    if (num === clozeNum) {
-                        return hint ? `[${hint}]` : '[...]';
-                    }
-                    return answer;
-                }).trim();
-
-                const back = paragraph.replace(/==c\d+::(.*?)==/gs, (_match: string, body: string): string => {
-                    const colonIdx = body.indexOf('::');
-                    return colonIdx !== -1 ? body.slice(0, colonIdx) : body;
-                }).trim();
+                let frontOut = '';
+                let backOut = '';
+                let cursor = 0;
+                for (const span of spans) {
+                    const plain = paragraph.slice(cursor, span.start);
+                    frontOut += plain;
+                    backOut += plain;
+                    const colonIdx = findSeparatorOutsideCodeAndMath(span.body, '::');
+                    const answer = colonIdx !== -1 ? span.body.slice(0, colonIdx) : span.body;
+                    const hint = colonIdx !== -1 ? span.body.slice(colonIdx + 2) : '';
+                    frontOut += span.num === clozeNum ? (hint ? `[${hint}]` : '[...]') : answer;
+                    backOut += answer;
+                    cursor = span.end;
+                }
+                frontOut += paragraph.slice(cursor);
+                backOut += paragraph.slice(cursor);
+                const front = frontOut.trim();
+                const back = backOut.trim();
 
                 const card: Card = {
                     id: cardId,
@@ -1066,26 +1394,39 @@ export class DataManager {
         const deck = this.decks.get(deckId);
         if (!deck) return;
         if (fullDelete) {
-            this.runInBackground(() => this.removePath(deck.filePath), 'Failed to remove deck progress:');
+            void this.removePath(deck.filePath).catch((error: unknown) => {
+                console.error('Failed to remove deck progress:', error);
+                this.databaseError = getErrorMessage(error);
+                this.showSaveFailure();
+            });
         } else {
             this.fileMtimes.delete(deck.filePath);
+            this.indexedEmptyDecks.delete(deck.filePath);
             this.dropDeckCards(deckId);
         }
     }
 
     removePath(path: string): Promise<void> {
-        return this.trackOperation(this.removePathProgress(path));
+        return this.enqueueMaintenance(() => this.removePathProgress(path));
     }
 
     private async removePathProgress(path: string): Promise<void> {
         this.reviewRevision++;
+        this.detailedStatsCache = null;
         const matches = (filePath: string) => filePath === path || filePath.startsWith(`${path}/`);
         const ids = new Set<string>();
         for (const deck of this.decks.values()) {
             if (!matches(deck.filePath)) continue;
             for (const id of deck.cardIds) ids.add(id);
             this.fileMtimes.delete(deck.filePath);
+            this.indexedEmptyDecks.delete(deck.filePath);
             this.dropDeckCards(deck.id);
+        }
+        for (const indexedPath of this.indexedEmptyDecks) {
+            if (matches(indexedPath)) {
+                this.indexedEmptyDecks.delete(indexedPath);
+                this.fileMtimes.delete(indexedPath);
+            }
         }
         for (const filePath of this.noteReviews.keys()) {
             if (matches(filePath)) {
@@ -1099,10 +1440,10 @@ export class DataManager {
         }
         for (const id of ids) delete this.fsrsDataStore[id];
         this.undoStack = this.undoStack.filter(entry => !matches(entry.card.filePath));
-        await Promise.allSettled(this.backgroundTasks);
         try {
             if (this.pouchDB) {
-                const removed = await this.pouchDB.deleteFileStates(path, [...ids]);
+                const db = this.pouchDB;
+                const removed = await this.enqueuePouch(() => db.deleteFileStates(path, [...ids]));
                 for (const id of removed) delete this.fsrsDataStore[id];
             }
         } catch (error: unknown) {
@@ -1111,6 +1452,7 @@ export class DataManager {
             throw error;
         } finally {
             this.reviewRevision++;
+            this.detailedStatsCache = null;
             await this.save();
         }
     }
@@ -1137,23 +1479,42 @@ export class DataManager {
 
     private async rekeyRenamedFile(file: TFile, oldPath: string) {
         const renames: Array<{ oldId: string; newId: string; deckId: string; filePath: string }> = [];
+        const oldDeckId = this.getDeckId(oldPath);
 
-        if (this.decks.has(this.getDeckId(oldPath))) {
+        if (this.decks.has(oldDeckId)) {
             const content = await this.plugin.app.vault.read(file);
             const oldIds = this.collectCardIds(content, oldPath);
             const newIds = this.collectCardIds(content, file.path);
             const newDeckId = this.getDeckId(file.path);
+            const newBySuffix = new Map<string, string>();
+            for (const nid of newIds) {
+                if (nid.startsWith(`${newDeckId}::`)) {
+                    newBySuffix.set(nid.slice(newDeckId.length), nid);
+                }
+            }
             oldIds.forEach((oldId, i) => {
-                const newId = newIds[i];
-                if (!newId || newId === oldId || !this.fsrsDataStore[oldId] || this.fsrsDataStore[newId]) return;
+                const matchedBySuffix = oldId.startsWith(`${oldDeckId}::`)
+                    ? newBySuffix.get(oldId.slice(oldDeckId.length))
+                    : undefined;
+                const newId = matchedBySuffix ?? newIds[i];
+                if (!newId || newId === oldId || !this.fsrsDataStore[oldId]) return;
+                const existingTarget = this.fsrsDataStore[newId];
+                const sourceLast = this.fsrsDataStore[oldId].last_review?.getTime() ?? -1;
+                const targetLast = existingTarget?.last_review?.getTime() ?? -1;
+                if (existingTarget && targetLast > sourceLast) return;
                 renames.push({ oldId, newId, deckId: newDeckId, filePath: file.path });
             });
         }
 
         const oldNoteKey = `note::${oldPath}`;
         const newNoteKey = `note::${file.path}`;
-        if (this.noteReviews.delete(oldPath) && this.fsrsDataStore[oldNoteKey] && !this.fsrsDataStore[newNoteKey]) {
-            renames.push({ oldId: oldNoteKey, newId: newNoteKey, deckId: '', filePath: file.path });
+        if (this.noteReviews.delete(oldPath) && this.fsrsDataStore[oldNoteKey]) {
+            const existingTarget = this.fsrsDataStore[newNoteKey];
+            const sourceLast = this.fsrsDataStore[oldNoteKey].last_review?.getTime() ?? -1;
+            const targetLast = existingTarget?.last_review?.getTime() ?? -1;
+            if (!existingTarget || targetLast <= sourceLast) {
+                renames.push({ oldId: oldNoteKey, newId: newNoteKey, deckId: '', filePath: file.path });
+            }
         }
         if (renames.length === 0) return;
 
@@ -1163,10 +1524,10 @@ export class DataManager {
             delete this.fsrsDataStore[oldId];
             idMap.set(oldId, newId);
         }
-        for (const log of this.reviewHistory) {
+        this.reviewHistory = this.reviewHistory.map((log) => {
             const newId = idMap.get(log.cardId);
-            if (newId) log.cardId = newId;
-        }
+            return newId ? { ...log, cardId: newId } : log;
+        });
         for (const entry of this.undoStack) {
             const newId = idMap.get(entry.card.id);
             if (newId) {
@@ -1174,25 +1535,35 @@ export class DataManager {
             }
         }
         this.firstReviewAt = null;
+        this.detailedStatsCache = null;
 
         if (this.plugin.settings.usePouchDB && this.pouchDB) {
-            await this.pouchDB.rekeyCards(renames);
+            const db = this.pouchDB;
+            await this.enqueuePouch(() => db.rekeyCards(renames));
         }
     }
 
     renameDeck(file: TFile, oldPath: string): Promise<void> {
-        return this.trackOperation(this.renameDeckProgress(file, oldPath));
+        return this.enqueueMaintenance(() => this.renameDeckProgress(file, oldPath));
     }
 
     private async renameDeckProgress(file: TFile, oldPath: string): Promise<void> {
         this.reviewRevision++;
-        await Promise.allSettled(this.backgroundTasks);
+        this.detailedStatsCache = null;
         const oldDeckId = this.getDeckId(oldPath);
-        await this.rekeyRenamedFile(file, oldPath);
-        this.removeDeck(oldDeckId, false);
-        this.fileMtimes.delete(oldPath);
-        await this.updateFile(file);
-        await this.save();
+        try {
+            await this.rekeyRenamedFile(file, oldPath);
+        } catch (error: unknown) {
+            this.databaseError = getErrorMessage(error);
+            this.showSaveFailure();
+            throw error;
+        } finally {
+            this.removeDeck(oldDeckId, false);
+            this.fileMtimes.delete(oldPath);
+            this.indexedEmptyDecks.delete(oldPath);
+            await this.updateFile(file);
+            await this.save();
+        }
     }
 
     recalculateAllDeckStats() {
@@ -1258,10 +1629,13 @@ export class DataManager {
             });
     }
 
-    private getTodayLogs(): ReviewLog[] {
-        const todayStart = new Date();
-        todayStart.setHours(0, 0, 0, 0);
-        const start = todayStart.getTime();
+    private getTodayLogs(todayStartMs?: number): ReviewLog[] {
+        let start = todayStartMs;
+        if (start === undefined) {
+            const todayStart = new Date();
+            todayStart.setHours(0, 0, 0, 0);
+            start = todayStart.getTime();
+        }
         let i = this.reviewHistory.length;
         while (i > 0 && this.reviewHistory[i - 1].timestamp >= start) i--;
         return this.reviewHistory.slice(i);
@@ -1279,16 +1653,20 @@ export class DataManager {
         return this.firstReviewAt;
     }
 
-    private getReviewedTodayCount(deckId: string): number {
-        const todayStart = new Date();
-        todayStart.setHours(0, 0, 0, 0);
-        const todayMs = todayStart.getTime();
+    private getReviewedTodayCount(deckId: string, todayMs?: number, todayLogs?: ReviewLog[]): number {
+        let startMs = todayMs;
+        if (startMs === undefined) {
+            const todayStart = new Date();
+            todayStart.setHours(0, 0, 0, 0);
+            startMs = todayStart.getTime();
+        }
+        const logs = todayLogs ?? this.getTodayLogs(startMs);
         const firstReviewAt = this.getFirstReviewAt();
         const seen = new Set<string>();
-        for (const log of this.getTodayLogs()) {
+        for (const log of logs) {
             if (this.cards.get(log.cardId)?.deckId !== deckId) continue;
             const first = firstReviewAt.get(log.cardId);
-            if (first !== undefined && first >= todayMs) continue;
+            if (first !== undefined && first >= startMs) continue;
             seen.add(log.cardId);
         }
         return seen.size;
@@ -1327,12 +1705,14 @@ export class DataManager {
 
         const todayStart = new Date();
         todayStart.setHours(0, 0, 0, 0);
+        const todayMs = todayStart.getTime();
+        const todayLogs = this.getTodayLogs(todayMs);
 
         const firstReviewAt = this.getFirstReviewAt();
 
         const newIntroducedToday = allCards.filter(c => {
             const first = firstReviewAt.get(c.id);
-            return first !== undefined && first >= todayStart.getTime();
+            return first !== undefined && first >= todayMs;
         }).length;
 
         const dueCards = allCards.filter(c =>
@@ -1347,7 +1727,7 @@ export class DataManager {
         const deckMaxReviews = deck.settings?.reviewsPerDay ?? this.plugin.settings.reviewsPerDay;
         const deckMaxNew = deck.settings?.newCardsPerDay ?? this.plugin.settings.newCardsPerDay;
 
-        const reviewsRemaining = Math.max(0, deckMaxReviews - this.getReviewedTodayCount(deckId));
+        const reviewsRemaining = Math.max(0, deckMaxReviews - this.getReviewedTodayCount(deckId, todayMs, todayLogs));
         const newCardsRemaining = Math.max(0, deckMaxNew - newIntroducedToday);
 
         if (!this.plugin.settings.burySiblings) {
@@ -1357,25 +1737,45 @@ export class DataManager {
             ];
         }
 
-        const reviewedTodayCards = this.getTodayLogs()
-            .map(l => this.cards.get(l.cardId))
-            .filter((c): c is Card => c !== undefined);
+        const buriedOwnersByKey = new Map<string, string[]>();
+        const markSiblingsBuried = (card: Card) => {
+            for (const key of siblingKeysForCard(card)) {
+                const owners = buriedOwnersByKey.get(key);
+                if (!owners) {
+                    buriedOwnersByKey.set(key, [card.id]);
+                } else if (owners.length === 1 && owners[0] !== card.id) {
+                    owners.push(card.id);
+                }
+            }
+        };
+        const hasBuriedSibling = (card: Card) => {
+            for (const key of siblingKeysForCard(card)) {
+                const owners = buriedOwnersByKey.get(key);
+                if (!owners) continue;
+                if (owners.length > 1 || owners[0] !== card.id) return true;
+            }
+            return false;
+        };
+
+        for (const l of todayLogs) {
+            const c = this.cards.get(l.cardId);
+            if (c) markSiblingsBuried(c);
+        }
 
         const selectedDue: Card[] = [];
         for (const card of dueCards) {
             if (selectedDue.length >= reviewsRemaining) break;
-            if (reviewedTodayCards.some(s => this.areSiblings(card, s))) continue;
-            if (selectedDue.some(q => this.areSiblings(card, q))) continue;
+            if (hasBuriedSibling(card)) continue;
             selectedDue.push(card);
+            markSiblingsBuried(card);
         }
 
         const selectedNew: Card[] = [];
         for (const card of newCards) {
             if (selectedNew.length >= newCardsRemaining) break;
-            if (reviewedTodayCards.some(s => this.areSiblings(card, s))) continue;
-            if (selectedDue.some(q => this.areSiblings(card, q))) continue;
-            if (selectedNew.some(q => this.areSiblings(card, q))) continue;
+            if (hasBuriedSibling(card)) continue;
             selectedNew.push(card);
+            markSiblingsBuried(card);
         }
 
         return [...selectedDue, ...selectedNew];
@@ -1420,6 +1820,7 @@ export class DataManager {
 
     undoLastRating(): Card | null {
         this.reviewRevision++;
+        this.detailedStatsCache = null;
         const entry = this.undoStack.pop();
         if (!entry) return null;
         const { card, previous, timestamp, gamification } = entry;
@@ -1446,11 +1847,10 @@ export class DataManager {
 
         if (this.plugin.settings.usePouchDB && this.pouchDB) {
             const db = this.pouchDB;
-            this.runInBackground(
-                () => previous ? db.saveCardState(card.id, card.deckId, card.filePath, previous) : db.deleteCardState(card.id),
-                'Failed to restore card state:',
-            );
-            this.runInBackground(() => db.deleteReviewLog(card.id, timestamp), 'Failed to remove review log:');
+            this.runInBackground(async () => {
+                await (previous ? db.saveCardState(card.id, card.deckId, card.filePath, previous) : db.deleteCardState(card.id));
+                await db.deleteReviewLog(card.id, timestamp);
+            }, 'Failed to undo card review in database:');
         }
         this.saveInBackground();
         this.recalculateAllDeckStats();
@@ -1459,6 +1859,7 @@ export class DataManager {
 
     updateCard(card: Card, rating: Rating) {
         this.reviewRevision++;
+        this.detailedStatsCache = null;
         const now = new Date();
         const timestamp = this.nextLogTimestamp(now.getTime());
         this.undoStack.push({
@@ -1474,16 +1875,21 @@ export class DataManager {
         const newFsrsData = schedulingCards[rating as Exclude<Rating, Rating.Manual>].card;
         this.fsrsDataStore[card.id] = newFsrsData;
         card.fsrsData = newFsrsData;
+        const live = this.cards.get(card.id);
+        if (live && live !== card) live.fsrsData = newFsrsData;
 
         const reviewLog: ReviewLog = { cardId: card.id, timestamp, rating };
         this.reviewHistory.push(reviewLog);
         reviewLog.xp = this.updateGamification(now, rating, newFsrsData);
         if (this.firstReviewAt && !this.firstReviewAt.has(card.id)) this.firstReviewAt.set(card.id, timestamp);
+        this.recalculateAllDeckStats();
 
         if (this.plugin.settings.usePouchDB && this.pouchDB) {
             const db = this.pouchDB;
-            this.runInBackground(() => db.saveCardState(card.id, card.deckId, card.filePath, newFsrsData), 'Failed to save card state:');
-            this.runInBackground(() => db.addReviewLog(card.id, timestamp, rating, reviewLog.xp), 'Failed to save review log:');
+            this.runInBackground(async () => {
+                await db.saveCardState(card.id, card.deckId, card.filePath, newFsrsData);
+                await db.addReviewLog(card.id, timestamp, rating, reviewLog.xp);
+            }, 'Failed to save card review:');
         }
 
         this.saveInBackground();
@@ -1639,17 +2045,24 @@ export class DataManager {
     getStats() {
         const now = new Date();
         const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
-        const reviewsToday = this.reviewHistory.filter((log) => log.timestamp >= todayStart);
+        const dayMs = 1000 * 60 * 60 * 24;
+        const cutoffMs = todayStart - 29 * dayMs;
+        let reviewsToday = 0;
         const activity: number[] = Array.from({ length: 30 }, () => 0);
 
-        this.reviewHistory.forEach((log) => {
+        for (let i = this.reviewHistory.length - 1; i >= 0; i--) {
+            const log = this.reviewHistory[i];
+            if (log.timestamp < cutoffMs) break;
+            if (log.timestamp >= todayStart) {
+                reviewsToday++;
+            }
             const logDate = new Date(log.timestamp);
             const logDayStart = new Date(logDate.getFullYear(), logDate.getMonth(), logDate.getDate()).getTime();
-            const daysAgo = Math.round((todayStart - logDayStart) / (1000 * 60 * 60 * 24));
+            const daysAgo = Math.round((todayStart - logDayStart) / dayMs);
             if (daysAgo >= 0 && daysAgo < 30) {
                 activity[29 - daysAgo]++;
             }
-        });
+        }
 
         const forecast: number[] = Array.from({ length: 7 }, () => 0);
         let mature = 0;
@@ -1666,7 +2079,7 @@ export class DataManager {
             total++;
 
             const dueDay = new Date(data.due.getFullYear(), data.due.getMonth(), data.due.getDate()).getTime();
-            const daysForward = Math.max(0, Math.round((dueDay - todayStart) / (1000 * 60 * 60 * 24)));
+            const daysForward = Math.max(0, Math.round((dueDay - todayStart) / dayMs));
             if (daysForward < 7) {
                 forecast[daysForward]++;
             }
@@ -1683,7 +2096,7 @@ export class DataManager {
         }
 
         return {
-            reviewsToday: reviewsToday.length,
+            reviewsToday,
             activity,
             forecast,
             maturity: {
@@ -1707,105 +2120,109 @@ export class DataManager {
     } {
         const base = this.getStats();
         const now = new Date();
+        const dayKey = this.toLocalDateString(now);
+        const fsrsKey = `${this.plugin.settings.fsrsParams.request_retention}|${this.plugin.settings.fsrsParams.maximum_interval}|${this.plugin.settings.fsrsParams.w.join(',')}`;
 
-        // Retention curve: replay review sequences to compute predicted R vs actual recall
-        const dailyBuckets = new Map<string, { predictedSum: number; actualSum: number; count: number }>();
-        const byCard = new Map<string, { timestamp: number; rating: Rating }[]>();
-        for (const log of this.reviewHistory) {
-            if (log.cardId.startsWith('note::')) continue;
-            if (!byCard.has(log.cardId)) byCard.set(log.cardId, []);
-            byCard.get(log.cardId)!.push({ timestamp: log.timestamp, rating: log.rating });
-        }
+        let cached = this.detailedStatsCache;
+        if (!cached || cached.reviewRevision !== this.reviewRevision || cached.dayKey !== dayKey || cached.fsrsKey !== fsrsKey) {
+            const dailyBuckets = new Map<string, { predictedSum: number; actualSum: number; count: number }>();
+            const dayCounts = new Map<string, number>();
+            const byCard = new Map<string, { timestamp: number; rating: Rating; dateKey: string }[]>();
 
-        for (const reviews of byCard.values()) {
-            reviews.sort((a, b) => a.timestamp - b.timestamp);
-            let state: import('ts-fsrs').Card | null = null;
-
-            for (let i = 0; i < reviews.length; i++) {
-                const review = reviews[i];
-                const dateKey = this.toLocalDateString(new Date(review.timestamp));
-
-                if (!dailyBuckets.has(dateKey)) {
-                    dailyBuckets.set(dateKey, { predictedSum: 0, actualSum: 0, count: 0 });
+            for (const log of this.reviewHistory) {
+                const dateKey = this.toLocalDateString(new Date(log.timestamp));
+                dayCounts.set(dateKey, (dayCounts.get(dateKey) || 0) + 1);
+                if (log.cardId.startsWith('note::')) continue;
+                let list = byCard.get(log.cardId);
+                if (!list) {
+                    list = [];
+                    byCard.set(log.cardId, list);
                 }
-                const bucket = dailyBuckets.get(dateKey)!;
-
-                if (state && i > 0) {
-                    const elapsedDays = (review.timestamp - reviews[i - 1].timestamp) / (1000 * 60 * 60 * 24);
-                    const stability = state.stability;
-                    const predictedR = Math.pow(1 + (Math.pow(0.9, 1 / -0.5) - 1) * Math.max(elapsedDays, 0) / Math.max(stability, 0.01), -0.5);
-                    bucket.predictedSum += predictedR;
-                } else {
-                    bucket.predictedSum += 1;
-                }
-
-                const repeatCard: FSRSCard = state ?? createEmptyCard(new Date(review.timestamp));
-                const schedulingCards = this.fsrs.repeat(repeatCard, new Date(review.timestamp));
-                const rating = review.rating as Exclude<Rating, Rating.Manual>;
-                state = schedulingCards[rating].card;
-
-                const actualR = review.rating >= Rating.Good ? 1 : 0;
-                bucket.actualSum += actualR;
-                bucket.count++;
+                list.push({ timestamp: log.timestamp, rating: log.rating, dateKey });
             }
-        }
 
-        const retentionCurve: { date: string; predicted: number; actual: number }[] = [];
-        const sortedDates = [...dailyBuckets.keys()].sort().slice(-60);
-        for (const date of sortedDates) {
-            const b = dailyBuckets.get(date)!;
-            retentionCurve.push({
-                date,
-                predicted: +(b.predictedSum / b.count).toFixed(3),
-                actual: +(b.actualSum / b.count).toFixed(3),
-            });
-        }
+            const buckets = [
+                { max: 1, label: '<1d' },
+                { max: 2, label: '1d' },
+                { max: 3, label: '2d' },
+                { max: 4, label: '3d' },
+                { max: 7, label: '4-6d' },
+                { max: 14, label: '1-2w' },
+                { max: 30, label: '2-4w' },
+                { max: Infinity, label: '>30d' },
+            ];
+            const intervalBuckets = buckets.map(b => ({ label: b.label, count: 0 }));
 
-        // Heatmap data: last 365 days
-        const heatmapData: { date: string; count: number }[] = [];
-        const dayCounts = new Map<string, number>();
-        for (const log of this.reviewHistory) {
-            const date = this.toLocalDateString(new Date(log.timestamp));
-            dayCounts.set(date, (dayCounts.get(date) || 0) + 1);
-        }
-        for (let i = 364; i >= 0; i--) {
-            const d = new Date(now);
-            d.setDate(d.getDate() - i);
-            const date = this.toLocalDateString(d);
-            heatmapData.push({ date, count: dayCounts.get(date) || 0 });
-        }
+            for (const reviews of byCard.values()) {
+                reviews.sort((a, b) => a.timestamp - b.timestamp);
+                let state: import('ts-fsrs').Card | null = null;
 
-        // Interval distribution
-        const intervalDeltas: number[] = [];
-        for (const reviews of byCard.values()) {
-            reviews.sort((a, b) => a.timestamp - b.timestamp);
-            for (let i = 1; i < reviews.length; i++) {
-                const deltaDays = (reviews[i].timestamp - reviews[i - 1].timestamp) / (1000 * 60 * 60 * 24);
-                intervalDeltas.push(deltaDays);
-            }
-        }
+                for (let i = 0; i < reviews.length; i++) {
+                    const review = reviews[i];
+                    let bucket = dailyBuckets.get(review.dateKey);
+                    if (!bucket) {
+                        bucket = { predictedSum: 0, actualSum: 0, count: 0 };
+                        dailyBuckets.set(review.dateKey, bucket);
+                    }
 
-        const buckets = [
-            { max: 1, label: '<1d' },
-            { max: 2, label: '1d' },
-            { max: 3, label: '2d' },
-            { max: 4, label: '3d' },
-            { max: 7, label: '4-6d' },
-            { max: 14, label: '1-2w' },
-            { max: 30, label: '2-4w' },
-            { max: Infinity, label: '>30d' },
-        ];
-        const intervalBuckets = buckets.map(b => ({ label: b.label, count: 0 }));
-        for (const d of intervalDeltas) {
-            for (let i = 0; i < buckets.length; i++) {
-                if (d < buckets[i].max) {
-                    intervalBuckets[i].count++;
-                    break;
+                    if (state && i > 0) {
+                        const elapsedDays = (review.timestamp - reviews[i - 1].timestamp) / (1000 * 60 * 60 * 24);
+                        const stability = state.stability;
+                        const predictedR = Math.pow(1 + (Math.pow(0.9, 1 / -0.5) - 1) * Math.max(elapsedDays, 0) / Math.max(stability, 0.01), -0.5);
+                        bucket.predictedSum += predictedR;
+
+                        for (let bIdx = 0; bIdx < buckets.length; bIdx++) {
+                            if (elapsedDays < buckets[bIdx].max) {
+                                intervalBuckets[bIdx].count++;
+                                break;
+                            }
+                        }
+                    } else {
+                        bucket.predictedSum += 1;
+                    }
+
+                    const reviewDate = new Date(review.timestamp);
+                    const repeatCard: FSRSCard = state ?? createEmptyCard(reviewDate);
+                    const schedulingCards = this.fsrs.repeat(repeatCard, reviewDate);
+                    const rating = review.rating as Exclude<Rating, Rating.Manual>;
+                    state = schedulingCards[rating].card;
+
+                    const actualR = review.rating >= Rating.Hard ? 1 : 0;
+                    bucket.actualSum += actualR;
+                    bucket.count++;
                 }
             }
+
+            const retentionCurve: { date: string; predicted: number; actual: number }[] = [];
+            const sortedDates = [...dailyBuckets.keys()].sort().slice(-60);
+            for (const date of sortedDates) {
+                const b = dailyBuckets.get(date)!;
+                retentionCurve.push({
+                    date,
+                    predicted: +(b.predictedSum / b.count).toFixed(3),
+                    actual: +(b.actualSum / b.count).toFixed(3),
+                });
+            }
+
+            const heatmapData: { date: string; count: number }[] = [];
+            for (let i = 364; i >= 0; i--) {
+                const d = new Date(now);
+                d.setDate(d.getDate() - i);
+                const date = this.toLocalDateString(d);
+                heatmapData.push({ date, count: dayCounts.get(date) || 0 });
+            }
+
+            cached = {
+                reviewRevision: this.reviewRevision,
+                fsrsKey,
+                dayKey,
+                retentionCurve,
+                heatmapData,
+                intervalBuckets,
+            };
+            this.detailedStatsCache = cached;
         }
 
-        // Per-deck stats
         const perDeckStats = this.getDecks().map(d => ({
             name: d.title,
             new: d.stats.new,
@@ -1815,26 +2232,27 @@ export class DataManager {
 
         return {
             ...base,
-            retentionCurve,
-            heatmapData,
-            intervalBuckets,
+            retentionCurve: cached.retentionCurve,
+            heatmapData: cached.heatmapData,
+            intervalBuckets: cached.intervalBuckets,
             perDeckStats,
         };
     }
 
     resetAllProgress(): Promise<void> {
-        return this.trackOperation(this.resetProgress());
+        return this.enqueueMaintenance(() => this.resetProgress());
     }
 
     private async resetProgress(): Promise<void> {
         console.debug('Nuclear option: Resetting all card progress...');
 
-        await Promise.allSettled(this.backgroundTasks);
         if (this.plugin.settings.usePouchDB && this.pouchDB) {
-            await this.pouchDB.clearReviewProgress();
+            const db = this.pouchDB;
+            await this.enqueuePouch(() => db.clearReviewProgress());
         }
 
         this.reviewRevision++;
+        this.detailedStatsCache = null;
         this.fsrsDataStore = {};
         this.reviewHistory = [];
         this.firstReviewAt = null;
@@ -1876,6 +2294,7 @@ export class DataManager {
 
     rateNote(filePath: string, rating: Rating) {
         this.reviewRevision++;
+        this.detailedStatsCache = null;
         const now = new Date();
         const timestamp = this.nextLogTimestamp(now.getTime());
         const existing = this.noteReviews.get(filePath);
@@ -1893,8 +2312,10 @@ export class DataManager {
 
         if (this.plugin.settings.usePouchDB && this.pouchDB) {
             const db = this.pouchDB;
-            this.runInBackground(() => db.saveCardState(noteKey, '', filePath, newFsrsData), 'Failed to save note review state:');
-            this.runInBackground(() => db.addReviewLog(noteKey, timestamp, rating, reviewLog.xp), 'Failed to save note review log:');
+            this.runInBackground(async () => {
+                await db.saveCardState(noteKey, '', filePath, newFsrsData);
+                await db.addReviewLog(noteKey, timestamp, rating, reviewLog.xp);
+            }, 'Failed to save note review:');
         }
 
         this.saveInBackground();

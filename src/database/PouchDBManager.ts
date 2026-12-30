@@ -7,6 +7,7 @@ import type { ReviewLog } from '../data/types';
 export interface CardStateDoc {
     _id: string;  // cardId
     _rev?: string;  // PouchDB revision
+    _conflicts?: string[];
     type: 'card_state';
     cardId: string;
     deckId: string;
@@ -65,8 +66,52 @@ export interface SyncMetaDoc {
 }
 
 const LOCAL_SYNC_META_ID = '_local/sync_meta';
+const BULK_CHUNK_SIZE = 500;
+const CARD_RANGES = [
+    { endkey: 'review_', inclusive_end: false },
+    { startkey: 'review_\ufff0' },
+] as const;
 
-import { getErrorMessage, sanitizeUrlForDisplay } from '../data/constants';
+import { getErrorMessage, sanitizeErrorForDisplay, sanitizeUrlForDisplay, splitRemoteUrlAuth } from '../data/constants';
+
+function toFsrsCard(doc: CardStateDoc): FSRSCard {
+    return {
+        due: new Date(doc.due),
+        stability: doc.stability,
+        difficulty: doc.difficulty,
+        elapsed_days: doc.elapsed_days,
+        scheduled_days: doc.scheduled_days,
+        reps: doc.reps,
+        lapses: doc.lapses,
+        state: doc.state,
+        last_review: doc.last_review ? new Date(doc.last_review) : undefined,
+    };
+}
+
+function parseTimestampMs(value?: string): number {
+    if (!value) return 0;
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) ? ms : 0;
+}
+
+function pickWinningCardState(docs: CardStateDoc[]): CardStateDoc {
+    return docs.reduce((best, candidate) => {
+        if (candidate.reps !== best.reps) {
+            return candidate.reps > best.reps ? candidate : best;
+        }
+        const candidateUpdated = parseTimestampMs(candidate.updated_at);
+        const bestUpdated = parseTimestampMs(best.updated_at);
+        if (candidateUpdated !== bestUpdated) {
+            return candidateUpdated > bestUpdated ? candidate : best;
+        }
+        const candidateLast = parseTimestampMs(candidate.last_review);
+        const bestLast = parseTimestampMs(best.last_review);
+        if (candidateLast !== bestLast) {
+            return candidateLast > bestLast ? candidate : best;
+        }
+        return (candidate._rev ?? '') > (best._rev ?? '') ? candidate : best;
+    });
+}
 
 function getErrorStatus(error: unknown): number | undefined {
     if (typeof error !== 'object' || error === null || !('status' in error)) {
@@ -108,8 +153,11 @@ async function closeRemoteDb(db: PouchDB.Database): Promise<void> {
 export class PouchDBManager {
     private db: PouchDB.Database;
     private syncHandler: PouchDB.Replication.Sync<object> | null = null;
+    private liveRemoteDb: PouchDB.Database | null = null;
+    private manualSyncHandler: PouchDB.Replication.Sync<object> | null = null;
     private remoteUrl: string | null = null;
     private syncing: boolean = false;
+    private closed: boolean = false;
     private retryCount: number = 0;
     private maxRetries: number = 5;
     private syncEventHandlers: {
@@ -153,15 +201,100 @@ export class PouchDBManager {
         this.syncEventHandlers.onComplete = handler;
     }
 
+    private createRemoteDb(remoteUrl: string): PouchDB.Database {
+        const { url, auth } = splitRemoteUrlAuth(remoteUrl);
+        return new PouchDB(url, auth ? { auth } : undefined);
+    }
+
+    private async bulkDocsChunked(
+        docs: Array<CardStateDoc | ReviewLogDoc | { _id: string; _rev?: string; _deleted: true }>,
+    ): Promise<Array<PouchDB.Core.Response | PouchDB.Core.Error>> {
+        const allResults: Array<PouchDB.Core.Response | PouchDB.Core.Error> = [];
+        for (let i = 0; i < docs.length; i += BULK_CHUNK_SIZE) {
+            const chunk = docs.slice(i, i + BULK_CHUNK_SIZE);
+            const results = await this.db.bulkDocs(chunk);
+            allResults.push(...results);
+        }
+        return allResults;
+    }
+
+    private async existingRevsByKeys(keys: string[]): Promise<Map<string, string>> {
+        const revs = new Map<string, string>();
+        for (let i = 0; i < keys.length; i += BULK_CHUNK_SIZE) {
+            const chunk = keys.slice(i, i + BULK_CHUNK_SIZE);
+            const result = await this.db.allDocs({ keys: chunk });
+            for (const row of result.rows) {
+                if ('value' in row && row.value?.rev) {
+                    revs.set(row.key, row.value.rev);
+                }
+            }
+        }
+        return revs;
+    }
+
+    private async resolveCardConflicts(doc: CardStateDoc): Promise<CardStateDoc> {
+        const conflicts = doc._conflicts;
+        if (!conflicts || conflicts.length === 0) return doc;
+
+        const candidates: CardStateDoc[] = [doc];
+        for (const rev of conflicts) {
+            try {
+                const branch = await this.db.get<CardStateDoc>(doc._id, { rev });
+                if (branch.type === 'card_state') {
+                    candidates.push(branch);
+                }
+            } catch (err: unknown) {
+                if (getErrorStatus(err) !== 404) throw err;
+            }
+        }
+
+        const winner = pickWinningCardState(candidates);
+        const losingRevs = candidates
+            .filter((candidate) => candidate._rev && candidate._rev !== doc._rev && candidate._rev !== winner._rev)
+            .map((candidate) => candidate._rev as string);
+
+        const writes: Array<CardStateDoc | { _id: string; _rev: string; _deleted: true }> = [];
+        let cleanedWinner: CardStateDoc = { ...winner };
+        delete cleanedWinner._conflicts;
+
+        if (winner._rev !== doc._rev) {
+            cleanedWinner = {
+                ...winner,
+                _id: doc._id,
+                _rev: doc._rev,
+                updated_at: new Date().toISOString(),
+            };
+            delete cleanedWinner._conflicts;
+            writes.push(cleanedWinner);
+            if (winner._rev) losingRevs.push(winner._rev);
+        }
+        for (const rev of losingRevs) {
+            writes.push({ _id: doc._id, _rev: rev, _deleted: true });
+        }
+
+        if (writes.length > 0) {
+            await this.db.bulkDocs(writes).catch((err: unknown) => {
+                if (getErrorStatus(err) !== 409) {
+                    console.error('Failed to resolve card state conflicts:', sanitizeErrorForDisplay(err));
+                }
+            });
+        }
+        return cleanedWinner;
+    }
+
     // --- Card State Operations ---
 
     async saveCardState(cardId: string, deckId: string, filePath: string, fsrsData: FSRSCard): Promise<void> {
         try {
             await runWithConflictRetry(async () => {
                 let doc: CardStateDoc;
+                const losingRevs: string[] = [];
 
                 try {
-                    const existing = await this.db.get<CardStateDoc>(cardId);
+                    const existing = await this.db.get<CardStateDoc>(cardId, { conflicts: true });
+                    if (existing._conflicts?.length) {
+                        losingRevs.push(...existing._conflicts);
+                    }
                     doc = {
                         ...existing,
                         deckId,
@@ -177,6 +310,7 @@ export class PouchDBManager {
                         last_review: fsrsData.last_review?.toISOString(),
                         updated_at: new Date().toISOString()
                     };
+                    delete doc._conflicts;
                 } catch (err: unknown) {
                     if (getErrorStatus(err) === 404) {
                         doc = {
@@ -202,7 +336,18 @@ export class PouchDBManager {
                     }
                 }
 
-                await this.db.put(doc);
+                if (losingRevs.length > 0) {
+                    const results = await this.db.bulkDocs([
+                        doc,
+                        ...losingRevs.map((rev) => ({ _id: cardId, _rev: rev, _deleted: true as const })),
+                    ]);
+                    const error = results.find((result) => 'error' in result);
+                    if (error) {
+                        throw Object.assign(new Error(getErrorMessage(error)), { status: getErrorStatus(error) ?? 409 });
+                    }
+                } else {
+                    await this.db.put(doc);
+                }
             });
         } catch (error) {
             console.error('Error saving card state:', error);
@@ -212,21 +357,12 @@ export class PouchDBManager {
 
     async getCardState(cardId: string): Promise<FSRSCard | null> {
         try {
-            const doc = await this.db.get<CardStateDoc>(cardId);
-            
+            const doc = await this.db.get<CardStateDoc>(cardId, { conflicts: true });
+
             if (doc.type !== 'card_state') return null;
 
-            return {
-                due: new Date(doc.due),
-                stability: doc.stability,
-                difficulty: doc.difficulty,
-                elapsed_days: doc.elapsed_days,
-                scheduled_days: doc.scheduled_days,
-                reps: doc.reps,
-                lapses: doc.lapses,
-                state: doc.state,
-                last_review: doc.last_review ? new Date(doc.last_review) : undefined
-            };
+            const resolved = doc._conflicts?.length ? await this.resolveCardConflicts(doc) : doc;
+            return toFsrsCard(resolved);
         } catch (err: unknown) {
             if (getErrorStatus(err) === 404) {
                 return null;
@@ -237,33 +373,21 @@ export class PouchDBManager {
 
     async getAllCardStates(): Promise<Record<string, FSRSCard>> {
         try {
-            // Card IDs have no fixed prefix (deckId::blockId, a bare hash, or legacy fsrs-*),
-            // so read everything except the review log range and filter by document type.
-            const ranges = [
-                { endkey: 'review_', inclusive_end: false },
-                { startkey: 'review_\ufff0' }
-            ];
             const cardStates: Record<string, FSRSCard> = {};
 
-            for (const range of ranges) {
+            for (const range of CARD_RANGES) {
                 const result = await this.db.allDocs<CardStateDoc>({
                     include_docs: true,
-                    ...range
+                    conflicts: true,
+                    ...range,
                 });
 
                 for (const row of result.rows) {
                     if (row.doc && row.doc.type === 'card_state') {
-                        cardStates[row.doc.cardId] = {
-                            due: new Date(row.doc.due),
-                            stability: row.doc.stability,
-                            difficulty: row.doc.difficulty,
-                            elapsed_days: row.doc.elapsed_days,
-                            scheduled_days: row.doc.scheduled_days,
-                            reps: row.doc.reps,
-                            lapses: row.doc.lapses,
-                            state: row.doc.state,
-                            last_review: row.doc.last_review ? new Date(row.doc.last_review) : undefined
-                        };
+                        const resolved = row.doc._conflicts?.length
+                            ? await this.resolveCardConflicts(row.doc)
+                            : row.doc;
+                        cardStates[resolved.cardId] = toFsrsCard(resolved);
                     }
                 }
             }
@@ -289,58 +413,70 @@ export class PouchDBManager {
     }
 
     async rekeyCards(renames: Array<{ oldId: string; newId: string; deckId: string; filePath: string }>): Promise<void> {
+        if (renames.length === 0) return;
         const byOldId = new Map(renames.map((r) => [r.oldId, r]));
 
-        for (const { oldId, newId, deckId, filePath } of renames) {
-            await runWithConflictRetry(async () => {
-                let oldDoc: CardStateDoc;
-                try {
-                    oldDoc = await this.db.get<CardStateDoc>(oldId);
-                } catch (err: unknown) {
-                    if (getErrorStatus(err) === 404) return;
-                    throw err;
-                }
+        await runWithConflictRetry(async () => {
+            const oldKeys = renames.map((r) => r.oldId);
+            const newKeys = renames.map((r) => r.newId);
+            const [oldResult, newRevs] = await Promise.all([
+                this.db.allDocs<CardStateDoc>({ keys: oldKeys, include_docs: true, conflicts: true }),
+                this.existingRevsByKeys(newKeys),
+            ]);
 
-                let newRev: string | undefined;
-                try {
-                    newRev = (await this.db.get(newId))._rev;
-                } catch (err: unknown) {
-                    if (getErrorStatus(err) !== 404) throw err;
-                }
+            const writes: Array<CardStateDoc | { _id: string; _rev?: string; _deleted: true }> = [];
+            const now = new Date().toISOString();
 
-                await this.db.put({
+            for (const row of oldResult.rows) {
+                const rawDoc = 'doc' in row ? row.doc : null;
+                if (!rawDoc || rawDoc.type !== 'card_state' || !rawDoc._rev) continue;
+                const oldDoc = rawDoc._conflicts?.length ? await this.resolveCardConflicts(rawDoc) : rawDoc;
+                const rename = byOldId.get(oldDoc._id);
+                if (!rename) continue;
+
+                const nextDoc: CardStateDoc = {
                     ...oldDoc,
-                    _id: newId,
-                    _rev: newRev,
-                    cardId: newId,
-                    deckId,
-                    filePath,
-                    updated_at: new Date().toISOString()
-                });
-                await this.db.remove(oldDoc._id, oldDoc._rev as string);
-            });
-        }
+                    _id: rename.newId,
+                    _rev: newRevs.get(rename.newId),
+                    cardId: rename.newId,
+                    deckId: rename.deckId,
+                    filePath: rename.filePath,
+                    updated_at: now,
+                };
+                delete nextDoc._conflicts;
+                writes.push(nextDoc);
+                writes.push({ _id: oldDoc._id, _rev: oldDoc._rev, _deleted: true });
+            }
 
-        const logs = await this.db.allDocs<ReviewLogDoc>({
-            include_docs: true,
-            startkey: 'review_',
-            endkey: 'review_\ufff0'
-        });
-        const pendingLogs: Array<{ doc: ReviewLogDoc; newId: string; targetId: string }> = [];
-        for (const row of logs.rows) {
-            const doc = row.doc;
-            const rename = doc && doc.type === 'review_log' ? byOldId.get(doc.cardId) : undefined;
-            if (!doc || !rename) continue;
-            pendingLogs.push({ doc, newId: rename.newId, targetId: `review_${doc.timestamp}_${rename.newId}` });
-        }
-        if (pendingLogs.length > 0) {
-            const targetExisting = await this.db.allDocs({ keys: pendingLogs.map(item => item.targetId) });
-            const targetRevs = new Map<string, string>();
-            for (const row of targetExisting.rows) {
-                if ('value' in row && row.value && !('deleted' in row.value && row.value.deleted)) {
-                    targetRevs.set(row.key, row.value.rev);
+            if (writes.length > 0) {
+                const results = await this.bulkDocsChunked(writes);
+                const error = results.find((result) => 'error' in result);
+                if (error) {
+                    const status = getErrorStatus(error);
+                    if (status === 409) {
+                        throw Object.assign(new Error(getErrorMessage(error)), { status: 409 });
+                    }
+                    throw new Error(`Could not rekey cards: ${getErrorMessage(error)}`);
                 }
             }
+        });
+
+        await runWithConflictRetry(async () => {
+            const logs = await this.db.allDocs<ReviewLogDoc>({
+                include_docs: true,
+                startkey: 'review_',
+                endkey: 'review_\ufff0'
+            });
+            const pendingLogs: Array<{ doc: ReviewLogDoc; newId: string; targetId: string }> = [];
+            for (const row of logs.rows) {
+                const doc = row.doc;
+                const rename = doc && doc.type === 'review_log' ? byOldId.get(doc.cardId) : undefined;
+                if (!doc || !rename || !doc._rev) continue;
+                pendingLogs.push({ doc, newId: rename.newId, targetId: `review_${doc.timestamp}_${rename.newId}` });
+            }
+            if (pendingLogs.length === 0) return;
+
+            const targetRevs = await this.existingRevsByKeys(pendingLogs.map((item) => item.targetId));
             const writes: Array<ReviewLogDoc | { _id: string; _rev: string; _deleted: true }> = [];
             for (const { doc, newId, targetId } of pendingLogs) {
                 writes.push({
@@ -355,29 +491,44 @@ export class PouchDBManager {
                 });
                 writes.push({ _id: doc._id, _rev: doc._rev as string, _deleted: true });
             }
-            const results = await this.db.bulkDocs(writes);
-            const error = results.find(result => 'error' in result);
+            const results = await this.bulkDocsChunked(writes);
+            const error = results.find((result) => 'error' in result);
             if (error) {
+                const status = getErrorStatus(error);
+                if (status === 409) {
+                    throw Object.assign(new Error(getErrorMessage(error)), { status: 409 });
+                }
                 throw new Error(`Could not rekey review logs: ${getErrorMessage(error)}`);
             }
-        }
+        });
     }
 
     // --- Review Log Operations ---
 
     async addReviewLog(cardId: string, timestamp: number, rating: Rating, xp?: number): Promise<void> {
+        const logId = `review_${timestamp}_${cardId}`;
         try {
-            const doc: ReviewLogDoc = {
-                _id: `review_${timestamp}_${cardId}`,
-                type: 'review_log',
-                cardId,
-                timestamp,
-                rating,
-                xp,
-                created_at: new Date().toISOString()
-            };
+            await runWithConflictRetry(async () => {
+                let existingRev: string | undefined;
+                try {
+                    const existing = await this.db.get<ReviewLogDoc>(logId);
+                    existingRev = existing._rev;
+                } catch (err: unknown) {
+                    if (getErrorStatus(err) !== 404) throw err;
+                }
+                const doc: ReviewLogDoc = {
+                    _id: logId,
+                    ...(existingRev ? { _rev: existingRev } : {}),
+                    type: 'review_log',
+                    cardId,
+                    timestamp,
+                    rating,
+                    xp,
+                    created_at: new Date().toISOString()
+                };
 
-            await this.db.put(doc);
+                await this.db.put(doc);
+            });
         } catch (error) {
             console.error('Error adding review log:', error);
             throw error;
@@ -396,8 +547,12 @@ export class PouchDBManager {
         await runWithConflictRetry(async () => {
             const now = new Date().toISOString();
             let cardDoc: CardStateDoc;
+            const losingRevs: string[] = [];
             try {
-                const existing = await this.db.get<CardStateDoc>(cardId);
+                const existing = await this.db.get<CardStateDoc>(cardId, { conflicts: true });
+                if (existing._conflicts?.length) {
+                    losingRevs.push(...existing._conflicts);
+                }
                 cardDoc = {
                     ...existing,
                     deckId,
@@ -413,6 +568,7 @@ export class PouchDBManager {
                     last_review: fsrsData.last_review?.toISOString(),
                     updated_at: now
                 };
+                delete cardDoc._conflicts;
             } catch (err: unknown) {
                 if (getErrorStatus(err) === 404) {
                     cardDoc = {
@@ -438,8 +594,17 @@ export class PouchDBManager {
                 }
             }
 
+            const logId = `review_${timestamp}_${cardId}`;
+            let existingLogRev: string | undefined;
+            try {
+                existingLogRev = (await this.db.get<ReviewLogDoc>(logId))._rev;
+            } catch (err: unknown) {
+                if (getErrorStatus(err) !== 404) throw err;
+            }
+
             const logDoc: ReviewLogDoc = {
-                _id: `review_${timestamp}_${cardId}`,
+                _id: logId,
+                ...(existingLogRev ? { _rev: existingLogRev } : {}),
                 type: 'review_log',
                 cardId,
                 timestamp,
@@ -448,7 +613,11 @@ export class PouchDBManager {
                 created_at: now
             };
 
-            const results = await this.db.bulkDocs([cardDoc, logDoc]);
+            const results = await this.db.bulkDocs([
+                cardDoc,
+                logDoc,
+                ...losingRevs.map((rev) => ({ _id: cardId, _rev: rev, _deleted: true as const })),
+            ]);
             const error = results.find(result => 'error' in result);
             if (error) {
                 const status = getErrorStatus(error);
@@ -465,13 +634,11 @@ export class PouchDBManager {
         logs: ReviewLog[]
     ): Promise<void> {
         const now = new Date().toISOString();
-        const existing = await this.db.allDocs({ keys: [
-            ...states.map(s => s.cardId), ...logs.map(log => `review_${log.timestamp}_${log.cardId}`),
-        ] });
-        const revs = new Map<string, string>();
-        for (const row of existing.rows) {
-            if ('value' in row && row.value && !('deleted' in row.value && row.value.deleted)) revs.set(row.key, row.value.rev);
-        }
+        const keys = [
+            ...states.map(s => s.cardId),
+            ...logs.map(log => `review_${log.timestamp}_${log.cardId}`),
+        ];
+        const revs = await this.existingRevsByKeys(keys);
 
         const docs: Array<CardStateDoc | ReviewLogDoc> = states.map(({ cardId, deckId, filePath, fsrs }) => ({
             _id: cardId,
@@ -505,7 +672,7 @@ export class PouchDBManager {
             });
         }
         if (docs.length > 0) {
-            const results = await this.db.bulkDocs(docs);
+            const results = await this.bulkDocsChunked(docs);
             const error = results.find(result => 'error' in result);
             if (error) throw new Error(`Could not import progress: ${getErrorMessage(error)}`);
         }
@@ -659,8 +826,20 @@ export class PouchDBManager {
         });
     }
 
+    private async cancelLiveSync(): Promise<void> {
+        if (this.syncHandler) {
+            this.syncHandler.cancel();
+            this.syncHandler = null;
+        }
+        if (this.liveRemoteDb) {
+            const prevRemote = this.liveRemoteDb;
+            this.liveRemoteDb = null;
+            await closeRemoteDb(prevRemote).catch(() => {});
+        }
+    }
+
     async setupSync(remoteUrl: string): Promise<void> {
-        const remoteDb = new PouchDB(remoteUrl);
+        const remoteDb = this.createRemoteDb(remoteUrl);
         try {
             this.retryCount = 0;
             // Validate remote DB before mutating local sync metadata or tearing down existing sync.
@@ -674,10 +853,8 @@ export class PouchDBManager {
                 lastSyncTime: new Date().toISOString(),
             });
 
-            if (this.syncHandler) {
-                this.syncHandler.cancel();
-                this.syncHandler = null;
-            }
+            await this.cancelLiveSync();
+            this.liveRemoteDb = remoteDb;
 
             this.syncHandler = this.db.sync(remoteDb, {
                 live: true,
@@ -685,36 +862,35 @@ export class PouchDBManager {
             })
             .on('change', (info: unknown) => {
                 console.debug('Sync change:', info);
-                this.retryCount = 0; // Reset retry count on successful change
+                this.retryCount = 0;
                 if (this.syncEventHandlers.onChange) {
                     this.syncEventHandlers.onChange(info);
                 }
             })
             .on('paused', (err: unknown) => {
-                console.debug('Sync paused:', err);
-                
+                console.debug('Sync paused:', err ? sanitizeErrorForDisplay(err) : undefined);
+
                 // Check for fatal errors (404 Not Found, 401 Unauthorized, 403 Forbidden)
                 const status = getErrorStatus(err);
                 if (status === 404 || status === 401 || status === 403) {
-                    console.error('Sync fatal error, stopping:', err);
-                    this.syncHandler?.cancel();
-                    this.syncHandler = null;
-                    // Notify error handler
+                    console.error('Sync fatal error, stopping:', sanitizeErrorForDisplay(err));
+                    void this.cancelLiveSync();
                     if (this.syncEventHandlers.onError) {
                         this.syncEventHandlers.onError(err);
                     }
                     return;
                 }
 
-                // Only count pauses with actual errors toward retry limit
-                // PouchDB emits paused with err=undefined for idle pauses (no changes to sync)
-                if (!err) return;
+                // Idle paused (err == null) indicates a healthy cycle; reset backoff error counter.
+                if (!err) {
+                    this.retryCount = 0;
+                    return;
+                }
 
                 this.retryCount++;
                 if (this.retryCount > this.maxRetries) {
                      console.error(`Max retries (${this.maxRetries}) reached. Stopping sync.`);
-                     this.syncHandler?.cancel();
-                     this.syncHandler = null;
+                     void this.cancelLiveSync();
                      if (this.syncEventHandlers.onError) {
                          this.syncEventHandlers.onError(new Error(`Max retries (${this.maxRetries}) reached. Check your connection and URL.`));
                      }
@@ -727,18 +903,12 @@ export class PouchDBManager {
             })
             .on('active', () => {
                 console.debug('Sync resumed');
-                // We don't reset retryCount here immediately because 'active' happens during retry attempts too.
-                // Only reset on 'change' (successful data transfer) or maybe after a long period of being active?
-                // Actually, if it becomes active, it means it connected.
-                // But in the loop it goes active -> paused -> active -> paused.
-                // So we should NOT reset retryCount on active if we want to catch the loop.
-                
                 if (this.syncEventHandlers.onActive) {
                     this.syncEventHandlers.onActive();
                 }
             })
             .on('error', (err: unknown) => {
-                console.error('Sync error:', err);
+                console.error('Sync error:', sanitizeErrorForDisplay(err));
                 if (this.syncEventHandlers.onError) {
                     this.syncEventHandlers.onError(err);
                 }
@@ -752,13 +922,13 @@ export class PouchDBManager {
 
         } catch (error) {
             await closeRemoteDb(remoteDb).catch(() => {});
-            console.error('Error setting up sync:', error);
+            console.error('Error setting up sync:', sanitizeErrorForDisplay(error));
             throw error;
         }
     }
 
     async testConnection(remoteUrl: string): Promise<{ remoteInfo: unknown; localInfo: unknown }> {
-        const remoteDb = new PouchDB(remoteUrl);
+        const remoteDb = this.createRemoteDb(remoteUrl);
 
         try {
             const [remoteInfo, localInfo] = await Promise.all([
@@ -772,7 +942,7 @@ export class PouchDBManager {
         }
     }
 
-    async manualSync(): Promise<void> {
+    async manualSync(timeoutMs = 30000): Promise<void> {
         if (!this.remoteUrl) {
             throw new Error('No remote URL configured');
         }
@@ -782,52 +952,95 @@ export class PouchDBManager {
         }
 
         this.syncing = true;
-        const remoteDb = new PouchDB(this.remoteUrl);
+        const remoteDb = this.createRemoteDb(this.remoteUrl);
 
         try {
             return await new Promise((resolve, reject) => {
-                void this.db.sync(remoteDb)
+                let settled = false;
+                let timer: number | undefined;
+                const finish = (err?: unknown) => {
+                    if (settled) return;
+                    settled = true;
+                    if (timer !== undefined && typeof window !== 'undefined') window.clearTimeout(timer);
+                    this.manualSyncHandler = null;
+                    if (err !== undefined) reject(toError(err));
+                    else resolve();
+                };
+
+                const handler = this.db.sync(remoteDb);
+                this.manualSyncHandler = handler;
+
+                if (timeoutMs > 0 && typeof window !== 'undefined') {
+                    timer = window.setTimeout(() => {
+                        handler.cancel();
+                        finish(new Error('Sync request timed out'));
+                    }, timeoutMs);
+                }
+
+                void handler
                     .on('change', (info: unknown) => {
                         console.debug('Manual sync change:', info);
                         if (this.syncEventHandlers.onChange) {
                             this.syncEventHandlers.onChange(info);
                         }
                     })
+                    .on('denied', (err: unknown) => {
+                        console.error('Manual sync denied:', sanitizeErrorForDisplay(err));
+                        if (this.syncEventHandlers.onError) {
+                            this.syncEventHandlers.onError(err);
+                        }
+                        finish(new Error(sanitizeErrorForDisplay(err) || 'Sync denied by remote database'));
+                    })
+                    .on('paused', (err: unknown) => {
+                        if (!err) return;
+                        console.error('Manual sync paused with error:', sanitizeErrorForDisplay(err));
+                        handler.cancel();
+                        if (this.syncEventHandlers.onError) {
+                            this.syncEventHandlers.onError(err);
+                        }
+                        finish(err);
+                    })
                     .on('complete', (info: unknown) => {
                         console.debug('Manual sync complete:', info);
                         void (async () => {
                             try {
                                 await this.writeSyncMeta({ lastSyncTime: new Date().toISOString() }).catch((err: unknown) => {
-                                    console.error('Failed to update sync time:', err);
+                                    console.error('Failed to update sync time:', sanitizeErrorForDisplay(err));
                                 });
                                 if (this.syncEventHandlers.onComplete) {
                                     this.syncEventHandlers.onComplete(info);
                                 }
-                                resolve();
+                                finish();
                             } catch (err: unknown) {
-                                reject(toError(err));
+                                finish(err);
                             }
                         })();
                     })
                     .on('error', (err: unknown) => {
-                        console.error('Manual sync error:', err);
+                        console.error('Manual sync error:', sanitizeErrorForDisplay(err));
                         if (this.syncEventHandlers.onError) {
                             this.syncEventHandlers.onError(err);
                         }
-                        reject(toError(err));
+                        finish(err);
                     });
             });
         } finally {
+            if (this.manualSyncHandler) {
+                this.manualSyncHandler.cancel();
+                this.manualSyncHandler = null;
+            }
             this.syncing = false;
             await closeRemoteDb(remoteDb).catch(() => {});
         }
     }
 
     async stopSync(): Promise<void> {
-        if (this.syncHandler) {
-            this.syncHandler.cancel();
-            this.syncHandler = null;
+        if (this.manualSyncHandler) {
+            this.manualSyncHandler.cancel();
+            this.manualSyncHandler = null;
         }
+        await this.cancelLiveSync();
+        if (this.closed) return;
 
         try {
             await runWithConflictRetry(async () => {
@@ -897,15 +1110,23 @@ export class PouchDBManager {
 
     // --- Utility Operations ---
 
+    async hasDocumentHistory(): Promise<boolean> {
+        const changes = await this.db.changes({ limit: 1 });
+        return changes.results.length > 0;
+    }
+
     async compact(): Promise<void> {
         await this.db.compact();
     }
 
     async close(): Promise<void> {
-        if (this.syncHandler) {
-            this.syncHandler.cancel();
-            this.syncHandler = null;
+        if (this.closed) return;
+        this.closed = true;
+        if (this.manualSyncHandler) {
+            this.manualSyncHandler.cancel();
+            this.manualSyncHandler = null;
         }
+        await this.cancelLiveSync();
         await this.db.close();
     }
 
@@ -917,10 +1138,10 @@ export class PouchDBManager {
         const desired = new Set([...states.map(state => state.cardId), ...logs.map(log => `review_${log.timestamp}_${log.cardId}`)]);
         const result = await this.db.allDocs<CardStateDoc | ReviewLogDoc>({ include_docs: true });
         const deletions = result.rows.flatMap(({ doc }) =>
-            doc && (doc.type === 'card_state' || doc.type === 'review_log') && !desired.has(doc._id)
-                ? [{ _id: doc._id, _rev: doc._rev, _deleted: true }] : []);
+            doc && (doc.type === 'card_state' || doc.type === 'review_log') && !desired.has(doc._id) && doc._rev
+                ? [{ _id: doc._id, _rev: doc._rev, _deleted: true as const }] : []);
         if (deletions.length > 0) {
-            const results = await this.db.bulkDocs(deletions);
+            const results = await this.bulkDocsChunked(deletions);
             const error = results.find(result => 'error' in result);
             if (error) throw new Error(`Could not repair progress: ${getErrorMessage(error)}`);
         }
@@ -928,12 +1149,20 @@ export class PouchDBManager {
 
     async deleteFileStates(path: string, cardIds: string[]): Promise<string[]> {
         const ids = new Set(cardIds);
-        const result = await this.db.allDocs<CardStateDoc>({ include_docs: true });
-        const docs = result.rows.flatMap(({ doc }) =>
-            doc?.type === 'card_state' && (ids.has(doc.cardId) || doc.filePath === path || doc.filePath.startsWith(`${path}/`))
-                ? [doc] : []);
+        const docs: CardStateDoc[] = [];
+        for (const range of CARD_RANGES) {
+            const result = await this.db.allDocs<CardStateDoc>({ include_docs: true, ...range });
+            for (const { doc } of result.rows) {
+                if (doc?.type === 'card_state' && (ids.has(doc.cardId) || doc.filePath === path || doc.filePath.startsWith(`${path}/`))) {
+                    docs.push(doc);
+                }
+            }
+        }
         if (docs.length > 0) {
-            const results = await this.db.bulkDocs(docs.map(doc => ({ _id: doc._id, _rev: doc._rev, _deleted: true })));
+            const deletions = docs
+                .filter((doc): doc is CardStateDoc & { _rev: string } => typeof doc._rev === 'string')
+                .map(doc => ({ _id: doc._id, _rev: doc._rev, _deleted: true as const }));
+            const results = await this.bulkDocsChunked(deletions);
             const error = results.find(result => 'error' in result);
             if (error) throw new Error(`Could not delete schedules: ${getErrorMessage(error)}`);
         }
@@ -943,21 +1172,25 @@ export class PouchDBManager {
     async clearReviewProgress(): Promise<void> {
         const result = await this.db.allDocs<CardStateDoc | ReviewLogDoc>({ include_docs: true });
         const deletions = result.rows.flatMap(({ doc }) =>
-            doc && (doc.type === 'card_state' || doc.type === 'review_log')
+            doc && (doc.type === 'card_state' || doc.type === 'review_log') && doc._rev
                 ? [{ _id: doc._id, _rev: doc._rev, _deleted: true as const }]
                 : []);
         // Keep deletion revisions so sync removes remote progress instead of downloading it again.
         if (deletions.length > 0) {
-            const results = await this.db.bulkDocs(deletions);
+            const results = await this.bulkDocsChunked(deletions);
             const error = results.find(result => 'error' in result);
             if (error) throw new Error(`Could not clear review progress: ${getErrorMessage(error)}`);
         }
     }
 
     async destroy(): Promise<void> {
-        if (this.syncHandler) {
-            this.syncHandler.cancel();
+        if (this.closed) return;
+        this.closed = true;
+        if (this.manualSyncHandler) {
+            this.manualSyncHandler.cancel();
+            this.manualSyncHandler = null;
         }
+        await this.cancelLiveSync();
         await this.db.destroy();
     }
 

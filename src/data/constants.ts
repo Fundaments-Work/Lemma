@@ -33,7 +33,7 @@ export const DEFAULT_SETTINGS: FSRSSettings = {
 };
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === 'object' && value !== null;
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 export function getErrorMessage(error: unknown): string {
@@ -93,6 +93,45 @@ export function sanitizeUrlForDisplay(value: string): string {
     }
 }
 
+export function sanitizeErrorForDisplay(error: unknown): string {
+    return getErrorMessage(error).replace(/https?:\/\/[^/\s@]+@/gi, (match) => {
+        const schemeEnd = match.indexOf('//');
+        return schemeEnd >= 0 ? match.slice(0, schemeEnd + 2) : '';
+    });
+}
+
+export function splitRemoteUrlAuth(rawUrl: string): { url: string; auth?: { username: string; password: string } } {
+    const trimmed = rawUrl.trim();
+    if (!trimmed) {
+        throw new Error('CouchDB server URL is empty');
+    }
+    let urlObj: URL;
+    try {
+        urlObj = new URL(trimmed);
+    } catch {
+        throw new Error('Invalid CouchDB server URL');
+    }
+    if (urlObj.protocol !== 'http:' && urlObj.protocol !== 'https:') {
+        throw new Error('CouchDB server URL must start with http:// or https://');
+    }
+    const decodeCred = (raw: string): string => {
+        if (!raw) return '';
+        try {
+            return decodeURIComponent(raw);
+        } catch {
+            return raw;
+        }
+    };
+    const username = decodeCred(urlObj.username);
+    const password = decodeCred(urlObj.password);
+    urlObj.username = '';
+    urlObj.password = '';
+    return {
+        url: urlObj.toString(),
+        ...(username || password ? { auth: { username, password } } : {}),
+    };
+}
+
 export function usesInsecureHttp(url: string): boolean {
     try {
         const parsed = new URL(url);
@@ -104,32 +143,40 @@ export function usesInsecureHttp(url: string): boolean {
 }
 
 export function buildAuthenticatedUrl(url: string, dbName: string, username: string, password: string): string {
-    try {
-        const urlObj = new URL(url.trim());
-        const cleanDbName = dbName.trim().replace(/^\/+|\/+$/g, '');
-        const pathSegments = urlObj.pathname.split('/').filter(Boolean);
-
-        if (cleanDbName) {
-            const lastSegment = pathSegments[pathSegments.length - 1];
-            if (lastSegment !== cleanDbName) {
-                pathSegments.push(cleanDbName);
-            }
-        }
-
-        urlObj.pathname = pathSegments.length > 0 ? `/${pathSegments.join('/')}` : '/';
-
-        if (username) {
-            urlObj.username = username.replace(/%/g, '%25');
-        }
-        if (password) {
-            urlObj.password = password.replace(/%/g, '%25');
-        }
-
-        return urlObj.toString();
-    } catch (error) {
-        console.error('Failed to build authenticated URL:', error);
-        return url;
+    const trimmed = url.trim();
+    if (!trimmed) {
+        throw new Error('CouchDB server URL is empty');
     }
+    let urlObj: URL;
+    try {
+        urlObj = new URL(trimmed);
+    } catch {
+        throw new Error('Invalid CouchDB server URL');
+    }
+    if (urlObj.protocol !== 'http:' && urlObj.protocol !== 'https:') {
+        throw new Error('CouchDB server URL must start with http:// or https://');
+    }
+
+    const cleanDbName = dbName.trim().replace(/^\/+|\/+$/g, '');
+    const pathSegments = urlObj.pathname.split('/').filter(Boolean);
+
+    if (cleanDbName) {
+        const lastSegment = pathSegments[pathSegments.length - 1];
+        if (lastSegment !== cleanDbName) {
+            pathSegments.push(cleanDbName);
+        }
+    }
+
+    urlObj.pathname = pathSegments.length > 0 ? `/${pathSegments.join('/')}` : '/';
+
+    if (username) {
+        urlObj.username = username.replace(/%/g, '%25');
+    }
+    if (password) {
+        urlObj.password = password.replace(/%/g, '%25');
+    }
+
+    return urlObj.toString();
 }
 
 export const LEGACY_DATABASE_NAME = 'lemma_local';

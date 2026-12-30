@@ -67,6 +67,7 @@ export class ReviewNoteModal extends Modal {
             .onClick(() => {
                 const current = this.getCurrentNote();
                 if (!current) return;
+                this.close();
                 void this.app.workspace.openLinkText(current.filePath, current.filePath);
             });
 
@@ -114,7 +115,7 @@ export class ReviewNoteModal extends Modal {
             if (file instanceof TFile) {
                 const content = await this.app.vault.read(file);
                 if (this.isClosed || token !== this.renderVersion) return;
-                const cleanContent = content.replace(/^---\n[\s\S]*?\n---\n?/, '').trim();
+                const cleanContent = content.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim();
                 await MarkdownRenderer.render(this.app, cleanContent, previewEl, noteData.filePath, this.renderComponent);
             }
         }

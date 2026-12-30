@@ -32,7 +32,7 @@ function isFiniteNumber(value: unknown): value is number {
     return typeof value === 'number' && Number.isFinite(value);
 }
 
-function parseCard(raw: unknown): FSRSData | null {
+export function parseCard(raw: unknown): FSRSData | null {
     if (!isRecord(raw)) return null;
     const due = toDate(raw.due);
     if (!due) return null;
@@ -73,6 +73,17 @@ function parseGamification(raw: unknown): Gamification | undefined {
     };
 }
 
+export function parseReviewLogEntry(entry: unknown): ReviewLog | null {
+    if (!isRecord(entry) || typeof entry.cardId !== 'string' || !isFiniteNumber(entry.timestamp)) return null;
+    if (!isFiniteNumber(entry.rating) || !Number.isInteger(entry.rating) || entry.rating < 1 || entry.rating > 4) return null;
+    return {
+        cardId: entry.cardId,
+        timestamp: entry.timestamp,
+        rating: entry.rating,
+        ...(isFiniteNumber(entry.xp) && entry.xp >= 0 ? { xp: entry.xp } : {}),
+    };
+}
+
 // Accepts a Lemma backup or a plugin data.json from any released version (same cardData/reviewHistory shape).
 export function parseBackup(text: string): BackupContent {
     let raw: unknown;
@@ -94,12 +105,9 @@ export function parseBackup(text: string): BackupContent {
 
     const reviewHistory: ReviewLog[] = [];
     for (const entry of raw.reviewHistory as unknown[]) {
-        if (isRecord(entry) && typeof entry.cardId === 'string' && isFiniteNumber(entry.timestamp)
-            && isFiniteNumber(entry.rating) && Number.isInteger(entry.rating) && entry.rating >= 1 && entry.rating <= 4) {
-            reviewHistory.push({
-                cardId: entry.cardId, timestamp: entry.timestamp, rating: entry.rating,
-                ...(isFiniteNumber(entry.xp) && entry.xp >= 0 ? { xp: entry.xp } : {}),
-            });
+        const parsed = parseReviewLogEntry(entry);
+        if (parsed) {
+            reviewHistory.push(parsed);
         } else {
             skipped++;
         }

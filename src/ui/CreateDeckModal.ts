@@ -7,6 +7,7 @@ export class CreateDeckModal extends Modal {
     private plugin: FSRSFlashcardsPlugin;
     private deckName = '';
     private folderPath = '';
+    private isCreating = false;
 
     constructor(app: App, plugin: FSRSFlashcardsPlugin) {
         super(app);
@@ -45,7 +46,8 @@ export class CreateDeckModal extends Modal {
                 .onClick(() => void this.handleCreate()));
 
         this.scope.register([], 'Enter', (evt: KeyboardEvent) => {
-            if (evt.target instanceof HTMLButtonElement) return;
+            const tag = (evt.target as { tagName?: string } | null)?.tagName?.toUpperCase();
+            if (tag === 'BUTTON') return;
             evt.preventDefault();
             void this.handleCreate();
         });
@@ -56,10 +58,12 @@ export class CreateDeckModal extends Modal {
     }
 
     private async handleCreate() {
+        if (this.isCreating) return;
         if (!this.deckName) {
             new Notice('Please enter a deck title.');
             return;
         }
+        this.isCreating = true;
 
         const cleanName = this.deckName.replace(/[\\/:*?"<>|]/g, '-');
         let fullPath = cleanName.endsWith('.md') ? cleanName : `${cleanName}.md`;
@@ -86,12 +90,14 @@ export class CreateDeckModal extends Modal {
             const newFile = await this.app.vault.create(fullPath, initialContent);
             this.close();
 
-            const leaf = this.app.workspace.getLeaf(false);
+            const leaf = this.app.workspace.getLeaf('tab') || this.app.workspace.getLeaf(false);
             await leaf.openFile(newFile);
             new Notice(`Deck created: ${this.deckName}`);
             this.plugin.refreshDashboardView();
         } catch (error: unknown) {
             new Notice(`Could not create deck: ${getErrorMessage(error)}`, 7000);
+        } finally {
+            this.isCreating = false;
         }
     }
 }

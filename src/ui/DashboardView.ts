@@ -13,6 +13,7 @@ type FSRSFlashcardsPlugin = import('../plugin/main').FSRSFlashcardsPlugin;
 
 export class DashboardView extends ItemView {
     private plugin: FSRSFlashcardsPlugin;
+    private isRefreshing = false;
     constructor(leaf: WorkspaceLeaf, plugin: FSRSFlashcardsPlugin) {
         super(leaf);
         this.plugin = plugin;
@@ -39,8 +40,14 @@ export class DashboardView extends ItemView {
             return;
         }
 
-        this.renderHeader();
-        this.renderDecks();
+        const decks = this.plugin.dataManager.getDecks();
+        const availableByDeck = new Map<string, number>();
+        for (const deck of decks) {
+            availableByDeck.set(deck.id, this.plugin.dataManager.getReviewQueue(deck.id).length);
+        }
+
+        this.renderHeader(decks, availableByDeck);
+        this.renderDecks(decks, availableByDeck);
         this.contentEl.scrollTop = this.plugin.dataManager.getDashboardScrollTop();
     }
 
@@ -72,7 +79,7 @@ export class DashboardView extends ItemView {
             .buttonEl.addClass('loading-spinner');
     }
 
-    private renderHeader() {
+    private renderHeader(decks: Deck[], availableByDeck: Map<string, number>) {
         const headerEl = this.contentEl.createDiv({ cls: 'fsrs-dashboard-header' });
 
         const headerTop = headerEl.createDiv({ cls: 'fsrs-header-top' });
@@ -105,8 +112,7 @@ export class DashboardView extends ItemView {
             }
             new ReviewModal(this.app, this.plugin, allDueCards).open();
         }, true);
-        const availableCount = this.plugin.dataManager.getDecks()
-            .reduce((sum, deck) => sum + this.plugin.dataManager.getReviewQueue(deck.id).length, 0);
+        const availableCount = decks.reduce((sum, deck) => sum + (availableByDeck.get(deck.id) ?? 0), 0);
         studyAllBtn.buttonEl.createSpan({ text: availableCount.toString(), cls: 'fsrs-action-badge' });
         studyAllBtn.buttonEl.setAttribute('aria-label', `Study all: ${availableCount} cards available within daily limits`);
 
@@ -127,7 +133,9 @@ export class DashboardView extends ItemView {
         setIcon(groupToggleBtn, grouping === 'tag' ? 'folder-tree' : 'tags');
         groupToggleBtn.addEventListener('click', () => {
             this.plugin.settings.dashboardGrouping = nextGrouping;
-            void this.plugin.saveSettings();
+            void this.plugin.saveSettings().catch((error: unknown) => {
+                new Notice(`Could not save dashboard grouping: ${getErrorMessage(error)}`);
+            });
             this.render();
         });
 
@@ -137,20 +145,21 @@ export class DashboardView extends ItemView {
 
         const refreshBtn = iconRow.createEl('button', { cls: 'clickable-icon', attr: { 'aria-label': 'Refresh' } });
         setIcon(refreshBtn, 'refresh-cw');
-        let refreshing = false;
+        if (this.isRefreshing) {
+            refreshBtn.disabled = true;
+            refreshBtn.addClass('is-spinning');
+        }
         refreshBtn.addEventListener('click', () => {
-            if (refreshing) return;
-            refreshing = true;
+            if (this.isRefreshing) return;
+            this.isRefreshing = true;
             refreshBtn.disabled = true;
             void (async () => {
                 refreshBtn.addClass('is-spinning');
                 try {
                     await this.plugin.dataManager.buildIndex();
-                    this.render();
                 } finally {
-                    refreshing = false;
-                    refreshBtn.disabled = false;
-                    refreshBtn.removeClass('is-spinning');
+                    this.isRefreshing = false;
+                    this.render();
                 }
             })();
         });
@@ -185,7 +194,6 @@ export class DashboardView extends ItemView {
             });
         }
 
-        const decks = this.plugin.dataManager.getDecks();
         const globalStats = decks.reduce((acc: { new: number; due: number; total: number }, deck: Deck) => {
             acc.new += deck.stats.new;
             acc.due += deck.stats.due;
@@ -229,16 +237,29 @@ export class DashboardView extends ItemView {
         bestEl.createSpan({ cls: 'fsrs-gamification-label', text: 'best streak' });
     }
 
-    private renderDecks() {
-        const decks = this.plugin.dataManager.getDecks();
+    private renderDecks(decks: Deck[], availableByDeck: Map<string, number>) {
         if (decks.length === 0) { this.renderEmptyState(); return; }
 
         for (const folder of this.plugin.dataManager.getDeckGroups()) {
-            this.renderFolderGroup(this.contentEl, folder);
+            this.renderFolderGroup(this.contentEl, folder, availableByDeck);
         }
     }
 
-    private renderFolderGroup(container: HTMLElement, folder: DeckFolder) {
+    private computeFolderAvailable(folder: DeckFolder, availableByDeck: Map<string, number>, cache = new Map<string, number>()): number {
+        const hit = cache.get(folder.path);
+        if (hit !== undefined) return hit;
+        let total = 0;
+        for (const deck of folder.decks) {
+            total += availableByDeck.get(deck.id) ?? 0;
+        }
+        for (const child of folder.folders) {
+            total += this.computeFolderAvailable(child, availableByDeck, cache);
+        }
+        cache.set(folder.path, total);
+        return total;
+    }
+
+    private renderFolderGroup(container: HTMLElement, folder: DeckFolder, availableByDeck: Map<string, number>) {
         const isTagGroup = folder.path.startsWith('tag:');
         const folderContainer = container.createDiv({ cls: 'fsrs-folder-group' });
         folderContainer.setAttribute('data-folder-path', folder.path);
@@ -273,20 +294,22 @@ export class DashboardView extends ItemView {
             cls: 'fsrs-folder-count',
         });
 
-        const available = this.plugin.dataManager.getFolderReviewQueue(folder.path).length;
+        const available = this.computeFolderAvailable(folder, availableByDeck);
+        const groupKindLabel = isTagGroup ? 'tag group' : 'folder';
+        const studyLabel = isTagGroup && folder.path !== 'tag:' ? `#${folder.path.slice(4)}` : folder.name;
         const studyFolder = heading.createEl('button', {
             cls: 'clickable-icon fsrs-folder-study',
-            attr: { 'aria-label': `Study folder ${folder.name}: ${available} cards available within daily limits` },
+            attr: { 'aria-label': `Study ${groupKindLabel} ${folder.name}: ${available} cards available within daily limits` },
         });
         setIcon(studyFolder, 'play');
         studyFolder.createSpan({ text: available.toString(), cls: 'fsrs-folder-available' });
         studyFolder.addEventListener('click', () => {
             const queue = this.plugin.dataManager.getFolderReviewQueue(folder.path);
             if (queue.length === 0) {
-                new Notice('No cards available in this folder within daily limits. Use cram on a deck to keep studying.');
+                new Notice(`No cards available in this ${groupKindLabel} within daily limits. Use cram on a deck to keep studying.`);
                 return;
             }
-            new ReviewModal(this.app, this.plugin, queue, folder.name).open();
+            new ReviewModal(this.app, this.plugin, queue, studyLabel).open();
         });
 
         const decksContainer = folderContainer.createDiv({ cls: 'fsrs-folder-decks' });
@@ -316,16 +339,16 @@ export class DashboardView extends ItemView {
         });
 
         for (const child of folder.folders) {
-            this.renderFolderGroup(decksContainer, child);
+            this.renderFolderGroup(decksContainer, child, availableByDeck);
         }
         for (const deck of folder.decks) {
-            this.renderDeckItem(decksContainer, deck);
+            this.renderDeckItem(decksContainer, deck, availableByDeck);
         }
     }
 
-    private renderDeckItem(container: HTMLElement, deck: Deck) {
+    private renderDeckItem(container: HTMLElement, deck: Deck, availableByDeck: Map<string, number>) {
         const hasDue = deck.stats.due > 0;
-        const available = this.plugin.dataManager.getReviewQueue(deck.id).length;
+        const available = availableByDeck.get(deck.id) ?? 0;
 
         const deckRow = container.createDiv({ cls: 'fsrs-deck-row' });
 

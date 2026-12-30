@@ -49,7 +49,7 @@ export class BrowseModal extends Modal {
         const container = this.contentEl.createDiv({ cls: 'fsrs-review-container' });
         container.addClass('fsrs-browse-container');
 
-        const leftControl = container.createDiv();
+        const leftControl = container.createDiv({ cls: 'fsrs-browse-nav' });
         this.prevButton = new ButtonComponent(leftControl)
             .setIcon('arrow-left')
             .setTooltip('Previous card (left arrow)')
@@ -65,7 +65,7 @@ export class BrowseModal extends Modal {
         this.answerContainer.createEl('hr');
         this.backEl = this.answerContainer.createDiv({ cls: 'fsrs-card-back' });
 
-        const rightControl = container.createDiv();
+        const rightControl = container.createDiv({ cls: 'fsrs-browse-nav' });
         this.nextButton = new ButtonComponent(rightControl)
             .setIcon('arrow-right')
             .setTooltip('Next card (right arrow)')
@@ -82,7 +82,8 @@ export class BrowseModal extends Modal {
         this.renderComponent.load?.();
 
         this.titleEl.empty();
-        this.titleEl.createSpan({ text: `Browsing (${this.currentCardIndex + 1}/${this.cards.length})` });
+        const titlePrefix = this.deckName ? `${this.deckName} — ` : '';
+        this.titleEl.createSpan({ text: `${titlePrefix}Browsing (${this.currentCardIndex + 1}/${this.cards.length})` });
         if (this.plugin.dataManager.isLeech?.(card)) {
             const lapses = card.fsrsData?.lapses ?? 0;
             this.titleEl.createSpan({

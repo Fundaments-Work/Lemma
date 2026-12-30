@@ -43,6 +43,7 @@ function coerceFsrsDates(fsrsData: FSRSCard): FSRSCard {
 
 export class DataMigration {
     private pouchDB: PouchDBManager;
+    private skippedCardIds = new Set<string>();
 
     constructor(pouchDB: PouchDBManager) {
         this.pouchDB = pouchDB;
@@ -53,26 +54,31 @@ export class DataMigration {
      */
     async migrateFromLegacy(legacyData: LegacyPluginData, deckMapping: Record<string, { deckId: string; filePath: string }>): Promise<void> {
         console.debug('Starting migration from legacy data.json to PouchDB...');
-        
+        this.skippedCardIds.clear();
+
         try {
             // 1. Migrate Settings
-            console.debug('Migrating settings...');
-            await this.pouchDB.saveSettings(legacyData.settings);
+            if (legacyData.settings) {
+                console.debug('Migrating settings...');
+                await this.pouchDB.saveSettings(legacyData.settings);
+            }
 
             // 2. Migrate Card States
-            console.debug(`Migrating ${Object.keys(legacyData.cardData).length} card states...`);
+            const cardEntries = Object.entries(legacyData.cardData ?? {});
+            console.debug(`Migrating ${cardEntries.length} card states...`);
             let migratedCards = 0;
             let skippedCards = 0;
             let failedCards = 0;
             let firstError: unknown = null;
 
-            for (const [cardId, fsrsData] of Object.entries(legacyData.cardData)) {
+            for (const [cardId, fsrsData] of cardEntries) {
                 const mapping = deckMapping[cardId] ?? (cardId.startsWith('note::')
                     ? { deckId: '', filePath: cardId.slice(6) }
                     : undefined);
 
                 if (!mapping) {
                     console.debug(`No deck mapping found for card: ${cardId} (orphaned)`);
+                    this.skippedCardIds.add(cardId);
                     skippedCards++;
                     continue;
                 }
@@ -98,11 +104,12 @@ export class DataMigration {
             }
 
             // 3. Migrate Review History
-            console.debug(`Migrating ${legacyData.reviewHistory.length} review logs...`);
+            const history = Array.isArray(legacyData.reviewHistory) ? legacyData.reviewHistory : [];
+            console.debug(`Migrating ${history.length} review logs...`);
             let migratedLogs = 0;
             let failedLogs = 0;
 
-            for (const log of legacyData.reviewHistory) {
+            for (const log of history) {
                 try {
                     await this.pouchDB.addReviewLog(log.cardId, log.timestamp, log.rating, log.xp);
                     migratedLogs++;
@@ -150,7 +157,10 @@ export class DataMigration {
     /**
      * Verify migration integrity
      */
-    async verifyMigration(legacyData: LegacyPluginData): Promise<{
+    async verifyMigration(
+        legacyData: LegacyPluginData,
+        deckMapping?: Record<string, { deckId: string; filePath: string }>,
+    ): Promise<{
         success: boolean;
         errors: string[];
         stats: {
@@ -163,16 +173,25 @@ export class DataMigration {
         console.debug('Verifying migration...');
         const errors: string[] = [];
 
-        // Check settings
-        const settings = await this.pouchDB.getSettings();
-        if (!settings) {
-            errors.push('Settings not migrated');
+        // Check settings when legacy settings exist
+        if (legacyData.settings) {
+            const settings = await this.pouchDB.getSettings();
+            if (!settings) {
+                errors.push('Settings not migrated');
+            }
         }
 
-        // Check card states
+        // Check non-skipped card states
         const cardStates = await this.pouchDB.getAllCardStates();
-        const totalCards = Object.keys(legacyData.cardData).length;
-        const migratedCards = Object.keys(cardStates).length;
+        const rawCardIds = Object.keys(legacyData.cardData ?? {});
+        const expectedCardIds = rawCardIds.filter((cardId) => {
+            if (deckMapping) {
+                return Boolean(deckMapping[cardId]) || cardId.startsWith('note::');
+            }
+            return !this.skippedCardIds.has(cardId);
+        });
+        const totalCards = expectedCardIds.length;
+        const migratedCards = expectedCardIds.filter((id) => Boolean(cardStates[id])).length;
 
         if (migratedCards < totalCards) {
             errors.push(`Only ${migratedCards}/${totalCards} cards migrated`);
@@ -180,8 +199,10 @@ export class DataMigration {
 
         // Check review logs
         const reviewHistory = await this.pouchDB.getReviewHistory();
-        const totalLogs = legacyData.reviewHistory.length;
-        const migratedLogs = reviewHistory.length;
+        const expectedLogs = Array.isArray(legacyData.reviewHistory) ? legacyData.reviewHistory : [];
+        const migratedLogKeys = new Set(reviewHistory.map((log) => `${log.timestamp}_${log.cardId}`));
+        const totalLogs = expectedLogs.length;
+        const migratedLogs = expectedLogs.filter((log) => migratedLogKeys.has(`${log.timestamp}_${log.cardId}`)).length;
 
         if (migratedLogs < totalLogs) {
             errors.push(`Only ${migratedLogs}/${totalLogs} review logs migrated`);

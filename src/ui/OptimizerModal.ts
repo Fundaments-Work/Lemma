@@ -1,5 +1,5 @@
 import { App, ButtonComponent, Modal, Notice, Setting } from 'obsidian';
-import { buildSequences, computeLossForWeights, optimize, type OptimizerResult } from '../data/FsrsOptimizer';
+import { buildSequences, computeLossForWeights, optimizeAsync, type OptimizerResult } from '../data/FsrsOptimizer';
 
 type FSRSFlashcardsPlugin = import('../plugin/main').FSRSFlashcardsPlugin;
 
@@ -110,17 +110,17 @@ export class OptimizerModal extends Modal {
                 }
             };
 
-            this.result = optimize(sequences, this.currentWeights, request_retention, maximum_interval, {
+            const result = await optimizeAsync(sequences, this.currentWeights, request_retention, maximum_interval, {
                 populationSize: 20,
                 generations: 30,
                 mutationRate: 0.8,
                 gamma: 0.01,
+                isAborted: () => this.isClosed,
                 onProgress,
             });
-
-            if (!this.isClosed) {
-                this.showResults(resultContainer, statusEl, sequences);
-            }
+            if (!result || this.isClosed) return;
+            this.result = result;
+            this.showResults(resultContainer, statusEl, sequences);
         } catch (error) {
             if (!this.isClosed) {
                 statusEl.setText(`Optimization failed: ${error}`);

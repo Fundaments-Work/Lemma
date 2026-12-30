@@ -11,46 +11,72 @@ import { ImportBackupModal } from '../ui/ImportBackupModal';
 import { ImportCardsModal } from '../ui/ImportCardsModal';
 import { updateNoteStudyActions } from '../ui/noteStudyAction';
 
+function nextClozeNumber(line: string): number {
+    let max = 0;
+    for (const match of line.matchAll(/==c(\d+)::/g)) {
+        const num = parseInt(match[1], 10);
+        if (num > max) max = num;
+    }
+    return max + 1;
+}
+
 class FSRSFlashcardsPlugin extends Plugin {
     settings: FSRSSettings;
     dataManager: DataManager;
     private databaseNameIsNew = false;
     private cleanupDebouncers: Array<() => void> = [];
+    private pendingModifiedFiles = new Set<TFile>();
+    private isProcessingPending = false;
+    private rerunPending = false;
 
     async onload() {
         addIcon(LEMMA_ICON_ID, LEMMA_ICON_SVG);
         await this.loadSettings();
         this.dataManager = new DataManager(this);
 
-        const pendingModifiedFiles = new Set<TFile>();
         const debouncedRefresh = debounce(() => {
             this.dataManager.recalculateAllDeckStats();
             this.refreshDashboardView();
         }, 500, true);
-        const processPendingFiles = debounce(async () => {
-            if (pendingModifiedFiles.size === 0) return;
-            const filesToProcess = Array.from(pendingModifiedFiles);
-            pendingModifiedFiles.clear();
+        const flushPendingFiles = async () => {
+            if (this.isProcessingPending) {
+                this.rerunPending = true;
+                return;
+            }
+            this.isProcessingPending = true;
+            try {
+                do {
+                    this.rerunPending = false;
+                    if (this.pendingModifiedFiles.size === 0) continue;
+                    const filesToProcess = Array.from(this.pendingModifiedFiles);
+                    this.pendingModifiedFiles.clear();
 
-            let anyDeckUpdated = false;
-            for (const file of filesToProcess) {
-                if (this.app.vault.getAbstractFileByPath(file.path) !== file) continue;
-                try {
-                    const changed = await this.dataManager.updateFile(file);
-                    if (changed) anyDeckUpdated = true;
-                    if (this.app.vault.getAbstractFileByPath(file.path) !== file) {
-                        await this.dataManager.removePath(file.path);
-                        anyDeckUpdated = true;
+                    let anyDeckUpdated = false;
+                    for (const file of filesToProcess) {
+                        if (this.app.vault.getAbstractFileByPath(file.path) !== file) continue;
+                        try {
+                            const changed = await this.dataManager.updateFile(file);
+                            if (changed) anyDeckUpdated = true;
+                            if (this.app.vault.getAbstractFileByPath(file.path) !== file) {
+                                await this.dataManager.removePath(file.path);
+                                anyDeckUpdated = true;
+                            }
+                        } catch (e) {
+                            console.error('Failed to update file:', e);
+                        }
                     }
-                } catch (e) {
-                    console.error('Failed to update file:', e);
-                }
-            }
 
-            if (anyDeckUpdated) {
-                this.dataManager.recalculateAllDeckStats();
-                this.refreshDashboardView();
+                    if (anyDeckUpdated) {
+                        this.dataManager.recalculateAllDeckStats();
+                        this.refreshDashboardView();
+                    }
+                } while (this.rerunPending || this.pendingModifiedFiles.size > 0);
+            } finally {
+                this.isProcessingPending = false;
             }
+        };
+        const processPendingFiles = debounce(() => {
+            void flushPendingFiles();
         }, 350, true);
         this.cleanupDebouncers.push(
             () => debouncedRefresh.cancel(),
@@ -63,10 +89,50 @@ class FSRSFlashcardsPlugin extends Plugin {
 
             await this.dataManager.initializeSync();
 
+            const enqueueFile = (file: TFile) => {
+                if (!this.dataManager.isDataLoaded()) return;
+                this.pendingModifiedFiles.add(file);
+                processPendingFiles();
+            };
+
             this.registerEvent(this.app.vault.on('create', (file) => {
                 if (file instanceof TFile && file.extension === 'md') {
-                    pendingModifiedFiles.add(file);
-                    processPendingFiles();
+                    enqueueFile(file);
+                }
+            }));
+            this.registerEvent(this.app.vault.on('modify', (file) => {
+                if (file instanceof TFile && file.extension === 'md') {
+                    enqueueFile(file);
+                }
+            }));
+            this.registerEvent(this.app.metadataCache.on('changed', (file) => {
+                if (file.extension === 'md') {
+                    enqueueFile(file);
+                }
+            }));
+            this.registerEvent(this.app.vault.on('delete', (file) => {
+                if (!this.dataManager.isDataLoaded()) return;
+                if (file instanceof TFile && file.extension !== 'md') return;
+                for (const pending of this.pendingModifiedFiles) {
+                    if (pending.path === file.path || pending.path.startsWith(`${file.path}/`)) {
+                        this.pendingModifiedFiles.delete(pending);
+                    }
+                }
+                void this.dataManager.removePath(file.path).then(debouncedRefresh).catch((error: unknown) => {
+                    new Notice(`Could not finish deleting progress: ${getErrorMessage(error)}`, 7000);
+                });
+            }));
+            this.registerEvent(this.app.vault.on('rename', (file, oldPath) => {
+                if (!this.dataManager.isDataLoaded()) return;
+                if (file instanceof TFile && (file.extension === 'md' || oldPath.endsWith('.md'))) {
+                    void (async () => {
+                        try {
+                            await this.dataManager.renameDeck(file, oldPath);
+                            debouncedRefresh();
+                        } catch (e: unknown) {
+                            console.error('Failed to rename deck:', e);
+                        }
+                    })();
                 }
             }));
 
@@ -179,8 +245,7 @@ class FSRSFlashcardsPlugin extends Plugin {
                 const selection = editor.getSelection();
                 if (selection) {
                     const existing = editor.getLine(editor.getCursor().line);
-                    const clozeMatch = existing.match(/==c(\d+)::/);
-                    const nextNum = clozeMatch ? parseInt(clozeMatch[1], 10) + 1 : 1;
+                    const nextNum = nextClozeNumber(existing);
                     editor.replaceSelection(`==c${nextNum}::${selection}==`);
                 } else {
                     const template = `==c1::text==`;
@@ -337,45 +402,10 @@ class FSRSFlashcardsPlugin extends Plugin {
                             const activeFile = this.app.workspace.getActiveFile();
                             if (activeFile) void this.dataManager.ensureDeckTag(activeFile);
                             const line = editor.getLine(editor.getCursor().line);
-                            const clozeMatch = line.match(/==c(\d+)::/);
-                            const nextNum = clozeMatch ? parseInt(clozeMatch[1], 10) + 1 : 1;
+                            const nextNum = nextClozeNumber(line);
                             editor.replaceSelection(`==c${nextNum}::${selection}==`);
                         });
                 });
-            }
-        }));
-
-        this.registerEvent(this.app.vault.on('modify', (file) => {
-            if (file instanceof TFile && file.extension === 'md') {
-                pendingModifiedFiles.add(file);
-                processPendingFiles();
-            }
-        }));
-        this.registerEvent(this.app.metadataCache.on('changed', (file) => {
-            if (file.extension === 'md') {
-                pendingModifiedFiles.add(file);
-                processPendingFiles();
-            }
-        }));
-        this.registerEvent(this.app.vault.on('delete', (file) => {
-            if (file instanceof TFile && file.extension !== 'md') return;
-            for (const pending of pendingModifiedFiles) {
-                if (pending.path === file.path || pending.path.startsWith(`${file.path}/`)) pendingModifiedFiles.delete(pending);
-            }
-            void this.dataManager.removePath(file.path).then(debouncedRefresh).catch((error: unknown) => {
-                new Notice(`Could not finish deleting progress: ${getErrorMessage(error)}`, 7000);
-            });
-        }));
-        this.registerEvent(this.app.vault.on('rename', (file, oldPath) => {
-            if (file instanceof TFile && (file.extension === 'md' || oldPath.endsWith('.md'))) {
-                void (async () => {
-                    try {
-                        await this.dataManager.renameDeck(file, oldPath);
-                        debouncedRefresh();
-                    } catch (e: unknown) {
-                        console.error('Failed to rename deck:', e);
-                    }
-                })();
             }
         }));
 
@@ -383,6 +413,8 @@ class FSRSFlashcardsPlugin extends Plugin {
     }
 
     onunload() {
+        this.pendingModifiedFiles.clear();
+        this.rerunPending = false;
         for (const cancel of this.cleanupDebouncers) cancel();
         this.cleanupDebouncers = [];
         void (async () => {
