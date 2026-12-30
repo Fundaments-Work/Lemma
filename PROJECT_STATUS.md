@@ -1,6 +1,6 @@
 # Lemma — Project status
 
-## Current state (v1.2.2)
+## Current state (v1.2.3)
 
 All core features are implemented and functional:
 

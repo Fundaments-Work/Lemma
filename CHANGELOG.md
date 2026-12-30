@@ -2,7 +2,32 @@
 
 All notable changes to this project will be documented in this file.
 
-## [1.2.2] - Unreleased
+## [1.2.3] - 2026-12-30
+
+This release adds second-tag deck grouping in the dashboard, restores a clean full-screen review layout with single-row header actions, and hardens PouchDB sync, conflict resolution, markdown card parsing, scheduling performance, and UI lifecycle reliability.
+
+### Added
+- **Second-tag dashboard grouping:** Organize dashboard decks by the second note tag (supporting nested tags like `#science/biology` and space-separated frontmatter tags) with a header toggle button and a Settings dropdown (`dashboardGrouping: 'tag' | 'folder'`).
+
+### Fixed
+- **Full-screen review modal & single-row controls:** Hid Obsidian's window title bar behind the immersive full-screen review modal and aligned Undo, Edit, and Close controls onto a single row without overlapping or closing the Obsidian window.
+- **Persistence, sync, and migration reliability:**
+  - Eliminated a self-deadlock in `removeDeck(deckId, true)` / maintenance queue serialization and guarded PouchDB close/destroy lifecycle states.
+  - Added deterministic `_conflicts` resolution on `card_state` documents across synced devices.
+  - Prevented startup `delete`/`rename` races from overwriting `data.json` and stopped stale `data.json` snapshots from resurrecting wiped progress when IndexedDB holds reset tombstones.
+  - Enforced `http://`/`https://` URL validation, separated CouchDB credentials from remote URLs, sanitized logged/displayed errors, added `manualSync()` timeout and cancellation handling, chunked `bulkDocs`/`allDocs` batches, and normalized legacy/orphaned migration verification.
+  - Handled malformed legacy card dates gracefully during startup.
+- **Markdown parser, scheduling, and optimizer fixes:**
+  - Enforced exact code fence matching, closed delimiter checks for frontmatter and `$$` math blocks, and inline code/math-safe splitting for `::`, `:::`, and cloze hint separators.
+  - Updated live deck stats on `updateCard()`, fixed `Rating.Hard` recall classification in `getDetailedStats()`, added $O(1)$ sibling burying lookups, and fixed 17-weight FSRS-4.5 support in `FsrsOptimizer`.
+- **UI & CSS lifecycle fixes:**
+  - Replaced cross-window `instanceof` checks in modals for popout compatibility, fixed `ReviewModal` pointer capture and requeued-card undo sibling restoration, moved `StatsModal` summary cards above charts, fixed `BrowseModal` and `typein` layout CSS, guarded `CreateCardModal` against non-markdown active files and double submits, opened created decks in a new tab, and closed `ReviewNoteModal` when jumping to the editor.
+
+### Performance
+- Cached custom-retention `FSRS` instances, per-revision `getDetailedStats()` analytics, and single-pass `DashboardView` queue availability counts.
+- Replaced synchronous `JSON.parse(JSON.stringify(...))` snapshots in `save()` with structural copies, made `OptimizerModal` run via yielding `optimizeAsync()`, and debounced deck-tag / FSRS weight settings updates.
+
+## [1.2.2] - 2026-12-04
 
 ### Added
 - Study the current flashcard note from a play icon beside Obsidian's reading and editing controls. Pending edits are saved before the session starts, and daily limits apply.
