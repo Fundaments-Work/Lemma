@@ -4,7 +4,7 @@ import type { Card, Deck, DeckSettings, FSRSData, FSRSParameters, Gamification, 
 import { DEFAULT_SETTINGS, isRecord, cyrb53hex, LEGACY_DATABASE_NAME, getDocsWritten, getErrorMessage, buildAuthenticatedUrl, sanitizeUrlForDisplay } from './constants';
 import { PouchDBManager } from '../database/PouchDBManager';
 import { buildBackup, type BackupContent } from './backup';
-import { buildDeckFolders } from './deckFolders';
+import { buildDeckFolders, buildDeckTagGroups } from './deckFolders';
 
 type FSRSFlashcardsPlugin = import('../plugin/main').FSRSFlashcardsPlugin;
 
@@ -473,6 +473,44 @@ export class DataManager {
         return false;
     }
 
+    private extractSecondaryTag(cache: CachedMetadata | null | undefined): string | undefined {
+        if (!cache) return undefined;
+        const rawDeckTag = this.plugin.settings.deckTag.toLowerCase().trim();
+        const bareDeckTag = rawDeckTag.startsWith('#') ? rawDeckTag.slice(1) : rawDeckTag;
+
+        const ordered: string[] = [];
+        const seen = new Set<string>();
+        const pushTag = (raw: string) => {
+            const clean = raw.trim().replace(/^#/, '');
+            if (!clean) return;
+            const lower = clean.toLowerCase();
+            if (seen.has(lower)) return;
+            seen.add(lower);
+            ordered.push(clean);
+        };
+
+        const frontmatter = isRecord(cache.frontmatter) ? cache.frontmatter : null;
+        if (frontmatter) {
+            const fmTags = frontmatter.tags ?? frontmatter.tag;
+            if (typeof fmTags === 'string') {
+                const parts = fmTags.includes(',') ? fmTags.split(',') : fmTags.split(/\s+/);
+                for (const part of parts) pushTag(part);
+            } else if (Array.isArray(fmTags)) {
+                for (const item of fmTags) {
+                    if (typeof item === 'string') pushTag(item);
+                }
+            }
+        }
+
+        if (cache.tags) {
+            for (const item of cache.tags) {
+                pushTag(item.tag);
+            }
+        }
+
+        return ordered.find(tag => tag.toLowerCase() !== bareDeckTag);
+    }
+
     private buildHeadingBreadcrumbs(lines: string[]): (string | undefined)[] {
         const breadcrumbs = new Array<string | undefined>(lines.length);
         const headingStack: string[] = [];
@@ -578,7 +616,8 @@ export class DataManager {
             const frontmatter = isRecord(cache?.frontmatter) ? cache.frontmatter : null;
             const title = frontmatter && typeof frontmatter.title === 'string' ? frontmatter.title : file.basename;
             const settings = this.parseDeckSettings(frontmatter);
-            const newDeck: Deck = { id: deckId, title, filePath: file.path, cardIds: new Set(), stats: { new: 0, due: 0, learning: 0 }, settings };
+            const groupTag = this.extractSecondaryTag(cache);
+            const newDeck: Deck = { id: deckId, title, filePath: file.path, cardIds: new Set(), stats: { new: 0, due: 0, learning: 0 }, settings, groupTag };
             const content = rawContent.replace(/\r\n/g, '\n');
             const lines = content.split('\n');
             const breadcrumbs = this.buildHeadingBreadcrumbs(lines);
@@ -1183,6 +1222,12 @@ export class DataManager {
         return buildDeckFolders(this.getDecks());
     }
 
+    getDeckGroups() {
+        const grouping = this.plugin.settings.dashboardGrouping ?? 'tag';
+        const decks = this.getDecks();
+        return grouping === 'tag' ? buildDeckTagGroups(decks) : buildDeckFolders(decks);
+    }
+
     isDashboardFolderExpanded(path: string): boolean {
         return this.plugin.settings.expandedDashboardFolders?.includes(path) ?? false;
     }
@@ -1337,6 +1382,15 @@ export class DataManager {
     }
 
     getFolderReviewQueue(path: string): Card[] {
+        if (path.startsWith('tag:')) {
+            const tagKey = path.slice(4).toLowerCase();
+            return this.getDecks()
+                .filter(deck => {
+                    const deckTag = (deck.groupTag?.replace(/^#/, '').trim() ?? '').toLowerCase();
+                    return tagKey === '' ? deckTag === '' : deckTag === tagKey || deckTag.startsWith(`${tagKey}/`);
+                })
+                .flatMap(deck => this.getReviewQueue(deck.id));
+        }
         return this.getDecks()
             .filter(deck => {
                 const slash = deck.filePath.lastIndexOf('/');

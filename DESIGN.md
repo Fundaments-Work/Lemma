@@ -77,7 +77,8 @@ review (user rates card)
 | `syncPassword` | `""` | CouchDB auth password |
 | `usePouchDB` | `true` | Use IndexedDB vs legacy JSON |
 | `databaseName` | Vault-scoped / `lemma_local` | IndexedDB database name |
-| `expandedDashboardFolders` | `[]` | Persisted expanded folder paths |
+| `dashboardGrouping` | `'tag'` | Group dashboard decks by second tag or folder |
+| `expandedDashboardFolders` | `[]` | Persisted expanded folder/tag group paths |
 | `burySiblings` | `true` | Defer sibling cards until next day |
 | `leechThreshold` | `8` | Lapses before displaying leech warning (`0` disables) |
 | `gamification` | Streaks/XP defaults | Streak, XP, and daily review counters |
@@ -264,8 +265,8 @@ IndexedDB (local)  ←PouchDB live sync→  CouchDB (remote)
 ## UI components
 
 ### DashboardView (`ItemView`)
-- Shows all decks grouped by folder
-- Collapsible folder groups (chevron toggle)
+- Shows all decks grouped by second note tag (`'tag'`, default) or vault folder (`'folder'`), with a header toggle and settings option
+- Collapsible folder/tag groups (chevron toggle)
 - Per-deck: study, cram, browse actions (hover-revealed)
 - Header: study all, statistics, custom study, help, refresh, sync
 - Stat pills: total/due/new card counts

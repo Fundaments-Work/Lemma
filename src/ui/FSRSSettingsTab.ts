@@ -121,6 +121,21 @@ export class FSRSSettingsTab extends PluginSettingTab {
                     this.plugin.refreshDashboardView();
                 }));
 
+        new Setting(containerEl)
+            .setName('Group dashboard decks by')
+            .setDesc('Organize decks in the dashboard by the second tag in each flashcard note or by vault folder.')
+            .addDropdown((dd) => dd
+                .addOption('tag', 'Second tag')
+                .addOption('folder', 'Folder')
+                .setValue(this.plugin.settings.dashboardGrouping ?? 'tag')
+                .onChange(async (value) => {
+                    if (value === 'tag' || value === 'folder') {
+                        this.plugin.settings.dashboardGrouping = value;
+                        await this.plugin.saveSettings();
+                        this.plugin.refreshDashboardView();
+                    }
+                }));
+
         new Setting(containerEl).setName('Appearance').setHeading();
 
         new Setting(containerEl)

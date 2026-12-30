@@ -33,7 +33,7 @@ vi.mock('../src/database/PouchDBManager', () => ({}));
 
 import { DashboardView } from '../src/ui/DashboardView';
 import { DataManager } from '../src/data/DataManager';
-import { buildDeckFolders } from '../src/data/deckFolders';
+import { buildDeckFolders, buildDeckTagGroups } from '../src/data/deckFolders';
 import { DEFAULT_SETTINGS } from '../src/data/constants';
 import type { Deck } from '../src/data/types';
 
@@ -60,13 +60,13 @@ beforeAll(() => {
     });
 });
 
-function deck(filePath: string, due = 0): Deck {
-    return { id: filePath, filePath, title: filePath.split('/').pop()!, cardIds: new Set(), stats: { new: 0, due, learning: 0 } };
+function deck(filePath: string, due = 0, groupTag?: string): Deck {
+    return { id: filePath, filePath, title: filePath.split('/').pop()!, cardIds: new Set(), stats: { new: 0, due, learning: 0 }, groupTag };
 }
 
-function setup(decks: Deck[]) {
+function setup(decks: Deck[], grouping: 'folder' | 'tag' = 'folder') {
     const plugin = {
-        settings: { ...DEFAULT_SETTINGS, usePouchDB: false },
+        settings: { ...DEFAULT_SETTINGS, usePouchDB: false, dashboardGrouping: grouping },
         saveSettings: vi.fn().mockResolvedValue(undefined),
     };
     const manager = new DataManager(plugin as never);
@@ -192,4 +192,69 @@ it('shows the actual available count separately from total due cards', () => {
     expect(view.contentEl.querySelector('.fsrs-action-badge')?.textContent).toBe('1');
     expect(view.contentEl.querySelector('.fsrs-stat-pill-due .fsrs-stat-pill-value')?.textContent).toBe('12');
     expect(view.contentEl.textContent).toContain('available today');
+});
+
+describe('Dashboard second-tag grouping', () => {
+    it('groups decks by second tag case-insensitively and handles nested and untagged decks', () => {
+        const groups = buildDeckTagGroups([
+            deck('Notes/Functions.md', 3, 'math'),
+            deck('Notes/Limits.md', 2, 'Math'),
+            deck('Notes/Calculus.md', 1, 'math/calculus'),
+            deck('Notes/Guide.md', 0),
+        ]);
+        expect(groups.map(g => g.name)).toEqual(['math', 'Untagged']);
+        const math = groups[0];
+        expect(math).toMatchObject({ path: 'tag:math', deckCount: 3, dueCount: 6 });
+        expect(math.decks.map(d => d.title)).toEqual(['Functions.md', 'Limits.md']);
+        expect(math.folders[0]).toMatchObject({ path: 'tag:math/calculus', name: 'calculus', deckCount: 1, dueCount: 1 });
+        expect(groups[1]).toMatchObject({ path: 'tag:', name: 'Untagged', deckCount: 1 });
+    });
+
+    it('extracts the second tag from note frontmatter or inline tags in DataManager', async () => {
+        const files = [
+            { path: 'Notes/Functions.md', basename: 'Functions', stat: { mtime: 1 } },
+            { path: 'Notes/Python.md', basename: 'Python', stat: { mtime: 1 } },
+            { path: 'Notes/Plain.md', basename: 'Plain', stat: { mtime: 1 } },
+        ];
+        const caches: Record<string, unknown> = {
+            'Notes/Functions.md': { frontmatter: { tags: ['flashcards', 'math', 'precalculus'] } },
+            'Notes/Python.md': { frontmatter: { tags: ['flashcards'] }, tags: [{ tag: '#python' }] },
+            'Notes/Plain.md': { frontmatter: { tags: ['flashcards'] } },
+        };
+        const plugin = {
+            app: {
+                vault: { getMarkdownFiles: () => files, read: async () => 'Q::A' },
+                metadataCache: { getFileCache: (f: { path: string }) => caches[f.path] },
+            },
+            settings: { ...DEFAULT_SETTINGS, usePouchDB: false, dashboardGrouping: 'tag' as const },
+            loadData: async () => null,
+            saveData: async () => undefined,
+        };
+        const manager = new DataManager(plugin as never);
+        await manager.buildIndex();
+
+        const groups = manager.getDeckGroups();
+        expect(groups.map(g => g.name)).toEqual(['math', 'python', 'Untagged']);
+        expect(manager.getFolderReviewQueue('tag:math')).toHaveLength(1);
+        expect(manager.getFolderReviewQueue('tag:')).toHaveLength(1);
+    });
+
+    it('renders tag groups in DashboardView and toggles between tag and folder grouping', () => {
+        const { view, plugin } = setup([
+            deck('Notes/Functions.md', 2, 'math'),
+            deck('Notes/Python.md', 1, 'python'),
+        ], 'tag');
+        vi.mocked((view as unknown as { renderHeader(): void }).renderHeader).mockRestore();
+        view.render();
+
+        expect(header(view, 'tag:math')).toBeTruthy();
+        expect(header(view, 'tag:python')).toBeTruthy();
+
+        const toggleBtn = view.contentEl.querySelector<HTMLButtonElement>('.fsrs-grouping-toggle')!;
+        expect(toggleBtn.getAttribute('aria-label')).toBe('Group by folder');
+        toggleBtn.click();
+
+        expect(plugin.settings.dashboardGrouping).toBe('folder');
+        expect(header(view, 'Notes')).toBeTruthy();
+    });
 });

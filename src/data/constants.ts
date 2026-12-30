@@ -19,6 +19,7 @@ export const DEFAULT_SETTINGS: FSRSSettings = {
     syncUsername: '',
     syncPassword: '',
     usePouchDB: true,
+    dashboardGrouping: 'tag',
     burySiblings: true,
     leechThreshold: 8,
     gamification: {

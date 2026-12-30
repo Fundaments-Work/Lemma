@@ -28,6 +28,7 @@ export interface FSRSSettings {
     syncPassword: string;
     usePouchDB: boolean;
     databaseName?: string;
+    dashboardGrouping?: 'folder' | 'tag';
     expandedDashboardFolders?: string[];
     burySiblings?: boolean;
     leechThreshold?: number;
@@ -66,6 +67,7 @@ export interface Deck {
     cardIds: Set<string>;
     stats: { new: number; due: number; learning: number };
     settings?: DeckSettings;
+    groupTag?: string;
 }
 
 export interface DeckFolder {

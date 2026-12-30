@@ -117,6 +117,20 @@ export class DashboardView extends ItemView {
 
         const iconRow = actionsRow.createDiv({ cls: 'fsrs-icon-row' });
 
+        const grouping = this.plugin.settings.dashboardGrouping ?? 'tag';
+        const nextGrouping = grouping === 'tag' ? 'folder' : 'tag';
+        const groupToggleLabel = grouping === 'tag' ? 'Group by folder' : 'Group by second tag';
+        const groupToggleBtn = iconRow.createEl('button', {
+            cls: 'clickable-icon fsrs-grouping-toggle',
+            attr: { 'aria-label': groupToggleLabel, title: groupToggleLabel },
+        });
+        setIcon(groupToggleBtn, grouping === 'tag' ? 'folder-tree' : 'tags');
+        groupToggleBtn.addEventListener('click', () => {
+            this.plugin.settings.dashboardGrouping = nextGrouping;
+            void this.plugin.saveSettings();
+            this.render();
+        });
+
         const helpBtn = iconRow.createEl('button', { cls: 'clickable-icon', attr: { 'aria-label': 'Help & guide' } });
         setIcon(helpBtn, 'help-circle');
         helpBtn.addEventListener('click', () => new HelpModal(this.app, this.plugin).open());
@@ -219,12 +233,13 @@ export class DashboardView extends ItemView {
         const decks = this.plugin.dataManager.getDecks();
         if (decks.length === 0) { this.renderEmptyState(); return; }
 
-        for (const folder of this.plugin.dataManager.getDeckFolders()) {
+        for (const folder of this.plugin.dataManager.getDeckGroups()) {
             this.renderFolderGroup(this.contentEl, folder);
         }
     }
 
     private renderFolderGroup(container: HTMLElement, folder: DeckFolder) {
+        const isTagGroup = folder.path.startsWith('tag:');
         const folderContainer = container.createDiv({ cls: 'fsrs-folder-group' });
         folderContainer.setAttribute('data-folder-path', folder.path);
         const isExpanded = this.plugin.dataManager.isDashboardFolderExpanded(folder.path);
@@ -239,7 +254,7 @@ export class DashboardView extends ItemView {
         setIcon(chevronIcon, isExpanded ? 'chevron-down' : 'chevron-right');
 
         const folderIcon = folderHeader.createDiv({ cls: 'fsrs-folder-icon' });
-        setIcon(folderIcon, isExpanded ? 'folder-open' : 'folder-closed');
+        setIcon(folderIcon, isTagGroup ? 'tag' : (isExpanded ? 'folder-open' : 'folder-closed'));
 
         folderHeader.createSpan({ text: folder.name, cls: 'fsrs-folder-name' });
 
@@ -289,7 +304,7 @@ export class DashboardView extends ItemView {
             folderHeader.setAttribute('aria-expanded', (!isCollapsed).toString());
             if (isCollapsed) { decksContainer.hide(); } else { decksContainer.show(); }
             setIcon(chevronIcon, isCollapsed ? 'chevron-right' : 'chevron-down');
-            setIcon(folderIcon, isCollapsed ? 'folder-closed' : 'folder-open');
+            setIcon(folderIcon, isTagGroup ? 'tag' : (isCollapsed ? 'folder-closed' : 'folder-open'));
         };
 
         folderHeader.addEventListener('click', toggleFolder);
